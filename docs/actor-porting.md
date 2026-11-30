@@ -1,6 +1,6 @@
 # Actor 源码移植记录
 
-移植对照基线为 Pekko commit `6f92b11eb5c958f56a197c7f8d8b6367e66e3a8c`。Java 包前缀为
+移植对照基线为 Pekko commit `f9795b1abb35a68e6de294a2ea2716c481356060`。Java 包前缀为
 `io.github.espen7.tapio`，相对包路径、class 名称和 method 名称尽量与 Pekko 一致。
 `ActorPath.Scheme` 统一提供 `tapio` ActorPath scheme 和 runtime 配置根；内部 `@InternalApi` 常量类 `io.github.espen7.tapio.actor.ConfigKeys` 集中收口 `tapio.*` 配置路径常量（Pekko 上游在各处直接内联 `"pekko.*"` 字符串，此常量表仅作 Java 侧内部配置键管理，不构成对外 Pekko 契约）。
 本记录按迁移批次更新；“本批对账完成”只表示所列契约已有实现和定向测试，不代表整个 Classic Actor
@@ -484,7 +484,7 @@ logging filter 和启动时配置日志仍未移植；serialization 不在当前
 - `ActorPath.toStringWithoutAddress` 只返回 path elements，不包含 address。
 
 Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.0 许可证。固定源码位于
-[Pekko actor/src/main](https://github.com/apache/pekko/tree/6f92b11eb5c958f56a197c7f8d8b6367e66e3a8c/actor/src/main)。
+[Pekko actor/src/main](https://github.com/apache/pekko/tree/f9795b1abb35a68e6de294a2ea2716c481356060/actor/src/main)。
 
 ## Extension、DynamicAccess 与虚拟线程执行器
 
@@ -530,7 +530,7 @@ Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.
 
 ## Remoting、Cluster、DistributedData 与 Cluster Sharding
 
-在 `6f92b11eb5c958f56a197c7f8d8b6367e66e3a8c` 基线基础上，新增以下模块以支持分布式 Classic Actor 与集群分片：
+在 `f9795b1abb35a68e6de294a2ea2716c481356060` 基线基础上，新增以下模块以支持分布式 Classic Actor 与集群分片：
 
 - **`tapio-actor` 序列化与 SPI 准备**：
   - 移植 `io.github.espen7.tapio.serialization.*`（`Serializer`、`SerializerWithStringManifest`、`ByteBufferSerializer`、`BaseSerializer`、`Serialization`、`SerializationExtension`、`LongSerializer`、`IntSerializer`、`StringSerializer`、`BooleanSerializer`、`ByteArraySerializer`、`JavaSerializer`、`DisabledJavaSerializer`、`NullSerializer`）。
