@@ -16,9 +16,14 @@ import io.github.espen7.tapio.annotation.InternalApi;
 
 import java.io.Serial;
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Objects;
@@ -46,6 +51,7 @@ public final class Gossip implements Serializable {
     private final VectorClock version;
     private final Map<UniqueAddress, Long> tombstones;
     private transient volatile Map<UniqueAddress, Member> membersMapCache;
+    private transient volatile byte[] seenDigestCache;
 
     /**
      * 构造不可变 {@link Gossip} 状态。
@@ -94,6 +100,60 @@ public final class Gossip implements Serializable {
         return tombstones;
     }
 
+    /** 返回当前是否仅包含单节点（或为空）。 */
+    public boolean isSingletonCluster() {
+        return members.size() == 1;
+    }
+
+    /** 返回当前成员是否分布在多个数据中心。 */
+    public boolean isMultiDc() {
+        return allDataCenters().size() > 1;
+    }
+
+    /** 返回当前集群所有成员的数据中心名称集合。 */
+    public Set<String> allDataCenters() {
+        Set<String> dcs = new HashSet<>();
+        for (Member m : members) {
+            dcs.add(m.dataCenter());
+        }
+        return Collections.unmodifiableSet(dcs);
+    }
+
+    /** 返回已确认当前 Gossip 版本的节点集合。 */
+    public Set<UniqueAddress> seenBy() {
+        return overview.seen();
+    }
+
+    /** 判断指定节点是否已见过当前 Gossip 版本。 */
+    public boolean seenByNode(UniqueAddress node) {
+        return overview.seen().contains(node);
+    }
+
+    /** 返回已排序 {@code seen} 集合的 SHA-1 摘要，用于 {@code GossipStatus} 快速比对。 */
+    public byte[] seenDigest() {
+        byte[] cached = seenDigestCache;
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            List<UniqueAddress> sorted = new ArrayList<>(overview.seen());
+            Collections.sort(sorted);
+            for (UniqueAddress ua : sorted) {
+                md.update(ua.address().toString().getBytes(StandardCharsets.UTF_8));
+                long uid = ua.longUid();
+                for (int shift = 56; shift >= 0; shift -= 8) {
+                    md.update((byte) (uid >>> shift));
+                }
+            }
+            byte[] dig = md.digest();
+            seenDigestCache = dig;
+            return dig;
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-1 unavailable", e);
+        }
+    }
+
     private Map<UniqueAddress, Member> membersMap() {
         Map<UniqueAddress, Member> map = membersMapCache;
         if (map == null) {
@@ -124,6 +184,11 @@ public final class Gossip implements Serializable {
         return new Gossip(members, nextOverview, nextClock, tombstones);
     }
 
+    /** 仅递增向量时钟版本号（不改动 {@code seen}，由调用方决定 {@code seen}/{@code onlySeen}/{@code clearSeen}）。 */
+    public Gossip incrementVersion(String nodeHash) {
+        return new Gossip(members, overview, version.increment(nodeHash), tombstones);
+    }
+
     /** 标记指定节点已见过当前 Gossip 版本。 */
     public Gossip seen(UniqueAddress node) {
         if (overview.seen().contains(node) || !hasMember(node)) {
@@ -132,12 +197,28 @@ public final class Gossip implements Serializable {
         return new Gossip(members, overview.seen(node), version, tombstones);
     }
 
+    /** 将 {@code seen} 重置为仅包含指定节点（若其为有效成员）。 */
+    public Gossip onlySeen(UniqueAddress node) {
+        Set<UniqueAddress> nextSeen = hasMember(node) ? Set.of(node) : Set.of();
+        return new Gossip(members, new GossipOverview(nextSeen, overview.reachability()), version, tombstones);
+    }
+
     /** 清除 {@code seen} 集合。 */
     public Gossip clearSeen() {
         if (overview.seen().isEmpty()) {
             return this;
         }
         return new Gossip(members, new GossipOverview(Set.of(), overview.reachability()), version, tombstones);
+    }
+
+    /** 合并另一份 Gossip 的 {@code seen} 集合。 */
+    public Gossip mergeSeen(Gossip that) {
+        if (this.overview.seen().equals(that.overview.seen())) {
+            return this;
+        }
+        Set<UniqueAddress> merged = new HashSet<>(this.overview.seen());
+        merged.addAll(that.overview.seen());
+        return new Gossip(members, new GossipOverview(merged, overview.reachability()), version, tombstones);
     }
 
     /** 返回仅含新成员的 Gossip 更新副本。 */
@@ -153,6 +234,97 @@ public final class Gossip implements Serializable {
     /** 返回添加了墓碑记录的 Gossip 副本。 */
     public Gossip withTombstones(Map<UniqueAddress, Long> nextTombstones) {
         return new Gossip(members, overview, version, nextTombstones);
+    }
+
+    /** 用更新后的成员集合替换或新增条目（优先按新实例替换同地址成员）。 */
+    public Gossip update(Set<Member> changedMembers) {
+        if (changedMembers.isEmpty()) {
+            return this;
+        }
+        TreeSet<Member> nextMembers = new TreeSet<>(Member.ORDERING);
+        nextMembers.addAll(changedMembers);
+        nextMembers.addAll(members);
+        return withMembers(nextMembers);
+    }
+
+    /** 将指定成员标记为 {@link MemberStatus#Down}，并从 {@code seen} 表中移除该节点。 */
+    public Gossip markAsDown(Member member) {
+        Member downed = member.status() == MemberStatus.Down ? member : member.copy(MemberStatus.Down);
+        TreeSet<Member> nextMembers = new TreeSet<>(Member.ORDERING);
+        nextMembers.add(downed);
+        nextMembers.addAll(members);
+        Set<UniqueAddress> nextSeen = new HashSet<>(overview.seen());
+        nextSeen.remove(member.uniqueAddress());
+        return new Gossip(nextMembers, new GossipOverview(nextSeen, overview.reachability()), version, tombstones);
+    }
+
+    /** 从成员环、{@code seen}、可达性表与向量时钟中移除指定节点集合并记录墓碑时间戳。 */
+    public Gossip removeAll(Set<UniqueAddress> removed, long timestampMillis) {
+        if (removed.isEmpty()) {
+            return this;
+        }
+        TreeSet<Member> nextMembers = new TreeSet<>(Member.ORDERING);
+        for (Member m : members) {
+            if (!removed.contains(m.uniqueAddress())) {
+                nextMembers.add(m);
+            }
+        }
+        Set<UniqueAddress> nextSeen = new HashSet<>(overview.seen());
+        nextSeen.removeAll(removed);
+        Reachability nextReach = overview.reachability().remove(removed);
+        VectorClock nextVersion = version;
+        Map<UniqueAddress, Long> nextTombstones = new HashMap<>(tombstones);
+        for (UniqueAddress rem : removed) {
+            nextVersion = nextVersion.prune(vclockName(rem));
+            nextTombstones.put(rem, timestampMillis);
+        }
+        return new Gossip(
+                nextMembers,
+                new GossipOverview(nextSeen, nextReach),
+                nextVersion,
+                nextTombstones);
+    }
+
+    /** 从向量时钟中移除指定节点的时钟键。 */
+    public Gossip prune(String vclockNode) {
+        VectorClock nextVersion = version.prune(vclockNode);
+        if (nextVersion == version) {
+            return this;
+        }
+        return new Gossip(members, overview, nextVersion, tombstones);
+    }
+
+    /** 清理早于给定时间戳的过期墓碑条目；若无变化则返回当前实例 {@code this}。 */
+    public Gossip pruneTombstones(long removedBeforeMillis) {
+        Map<UniqueAddress, Long> kept = null;
+        for (Map.Entry<UniqueAddress, Long> e : tombstones.entrySet()) {
+            if (e.getValue() < removedBeforeMillis) {
+                if (kept == null) {
+                    kept = new HashMap<>(tombstones);
+                }
+                kept.remove(e.getKey());
+            }
+        }
+        if (kept == null) {
+            return this;
+        }
+        return withTombstones(kept);
+    }
+
+    /** 判断从观察者节点视角看目标节点是否可达。 */
+    public boolean isReachable(UniqueAddress observer, UniqueAddress subject) {
+        return overview.reachability().isReachable(observer, subject);
+    }
+
+    /** 返回排除已标记为 Down 观察者记录后的可达性表。 */
+    public Reachability reachabilityExcludingDownedObservers() {
+        Set<UniqueAddress> downed = new HashSet<>();
+        for (Member m : members) {
+            if (m.status() == MemberStatus.Down) {
+                downed.add(m.uniqueAddress());
+            }
+        }
+        return downed.isEmpty() ? overview.reachability() : overview.reachability().removeObservers(downed);
     }
 
     /**
@@ -321,5 +493,19 @@ public final class Gossip implements Serializable {
     /** 判断本节点是否为当前数据中心的 Leader。 */
     public boolean isLeader(UniqueAddress selfUniqueAddress, String selfDataCenter) {
         return leaderOf(selfDataCenter).map(selfUniqueAddress::equals).orElse(false);
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        return obj instanceof Gossip other
+                && members.equals(other.members)
+                && overview.equals(other.overview)
+                && version.equals(other.version)
+                && tombstones.equals(other.tombstones);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(members, overview, version, tombstones);
     }
 }

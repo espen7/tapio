@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * INTERNAL API：不可变的可达性状态表，记录观察者节点对被观察节点的可达性视图与单调版本号。
@@ -219,6 +220,59 @@ public final class Reachability implements Serializable {
     /** 判断指定节点当前是否被所有观察者视为可达。 */
     public boolean isReachable(UniqueAddress node) {
         return !allUnreachableOrTerminated().contains(node);
+    }
+
+    /** 判断从 {@code observer} 视角看 {@code subject} 是否可达。 */
+    public boolean isReachable(UniqueAddress observer, UniqueAddress subject) {
+        return status(observer, subject) == ReachabilityStatus.Reachable;
+    }
+
+    /** 返回从 {@code observer} 视角观测到的 {@code subject} 状态（无记录时为 {@link ReachabilityStatus#Reachable}）。 */
+    public ReachabilityStatus status(UniqueAddress observer, UniqueAddress subject) {
+        for (Record r : records) {
+            if (r.observer().equals(observer) && r.subject().equals(subject)) {
+                return r.status();
+            }
+        }
+        return ReachabilityStatus.Reachable;
+    }
+
+    /** 返回是否全员可达（无任何不可达或已终止记录）。 */
+    public boolean isAllReachable() {
+        return records.isEmpty();
+    }
+
+    /** 返回指定观察者标记为不可达（不含 Terminated）的节点集合。 */
+    public Set<UniqueAddress> allUnreachableFrom(UniqueAddress observer) {
+        Set<UniqueAddress> set = new HashSet<>();
+        for (Record r : records) {
+            if (r.observer().equals(observer) && r.status() == ReachabilityStatus.Unreachable) {
+                set.add(r.subject());
+            }
+        }
+        return Collections.unmodifiableSet(set);
+    }
+
+    /** 移除给定观察者集合的全部观察记录与版本号。 */
+    public Reachability removeObservers(Set<UniqueAddress> observers) {
+        if (observers.isEmpty() || (records.isEmpty() && versions.isEmpty())) {
+            return this;
+        }
+        List<Record> nextRecords = records.stream()
+                .filter(r -> !observers.contains(r.observer()))
+                .toList();
+        Map<UniqueAddress, Long> nextVersions = new HashMap<>(versions);
+        observers.forEach(nextVersions::remove);
+        return new Reachability(nextRecords, nextVersions);
+    }
+
+    /** 按谓词过滤可达性记录并保留有效观察者版本号。 */
+    public Reachability filterRecords(Predicate<Record> pred) {
+        if (records.isEmpty()) {
+            return this;
+        }
+        List<Record> nextRecords = records.stream().filter(pred).toList();
+        return new Reachability(nextRecords, versions);
     }
 
     /** 返回所有作为观察者出现的节点集合。 */

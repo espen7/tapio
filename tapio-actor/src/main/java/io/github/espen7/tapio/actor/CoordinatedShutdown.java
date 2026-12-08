@@ -108,6 +108,25 @@ public final class CoordinatedShutdown implements Extension {
         }
     }
 
+    /** 加入种子节点超时失败触发的关闭原因。 */
+    public static final class ClusterJoinUnsuccessfulReason implements Reason {
+        /** 单例实例。 */
+        public static final ClusterJoinUnsuccessfulReason INSTANCE = new ClusterJoinUnsuccessfulReason();
+
+        private ClusterJoinUnsuccessfulReason() {
+        }
+    }
+
+    /** 检测到不兼容集群配置触发的关闭原因。 */
+    public static final class IncompatibleConfigurationDetectedReason implements Reason {
+        /** 单例实例。 */
+        public static final IncompatibleConfigurationDetectedReason INSTANCE =
+                new IncompatibleConfigurationDetectedReason();
+
+        private IncompatibleConfigurationDetectedReason() {
+        }
+    }
+
     private static final Reason UNKNOWN_REASON = new UnknownReason();
     private static final Reason ACTOR_SYSTEM_TERMINATE_REASON = new ActorSystemTerminateReason();
     private static final Reason JVM_EXIT_REASON = new JvmExitReason();

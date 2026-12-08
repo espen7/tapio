@@ -12,20 +12,25 @@
  */
 package io.github.espen7.tapio.cluster.protobuf;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedInputStream;
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.WireFormat;
+import com.typesafe.config.Config;
+import com.typesafe.config.ConfigFactory;
+import com.typesafe.config.ConfigRenderOptions;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.ExtendedActorSystem;
 import io.github.espen7.tapio.cluster.ClusterMessages;
+import io.github.espen7.tapio.cluster.ClusterUserAction;
 import io.github.espen7.tapio.cluster.Gossip;
 import io.github.espen7.tapio.cluster.GossipOverview;
+import io.github.espen7.tapio.cluster.InternalClusterAction;
 import io.github.espen7.tapio.cluster.Member;
 import io.github.espen7.tapio.cluster.MemberStatus;
 import io.github.espen7.tapio.cluster.Reachability;
 import io.github.espen7.tapio.cluster.UniqueAddress;
 import io.github.espen7.tapio.cluster.VectorClock;
-import io.github.espen7.tapio.remote.MessageSerializer;
 import io.github.espen7.tapio.remote.WireFormats;
 import io.github.espen7.tapio.serialization.BaseSerializer;
 import io.github.espen7.tapio.serialization.SerializerWithStringManifest;
@@ -54,6 +59,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
     private static final String WELCOME_MANIFEST = "W";
     private static final String LEAVE_MANIFEST = "L";
     private static final String DOWN_MANIFEST = "D";
+    private static final String PREPARE_SHUTDOWN_MANIFEST = "PS";
     private static final String INIT_JOIN_MANIFEST = "IJ";
     private static final String INIT_JOIN_ACK_MANIFEST = "IJA";
     private static final String INIT_JOIN_NACK_MANIFEST = "IJN";
@@ -62,6 +68,11 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
     private static final String EXITING_CONFIRMED_MANIFEST = "EC";
     private static final String GOSSIP_STATUS_MANIFEST = "GS";
     private static final String GOSSIP_ENVELOPE_MANIFEST = "GE";
+
+    private static final int CONFIG_CHECK_UNCHECKED = 0;
+    private static final int CONFIG_CHECK_INCOMPATIBLE = 1;
+    private static final int CONFIG_CHECK_UNSUPPORTED = 2;
+    private static final int CONFIG_CHECK_COMPATIBLE = 3;
 
     private final ExtendedActorSystem system;
     private final int identifier;
@@ -89,18 +100,19 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
     @Override
     public String manifest(Object obj) {
         return switch (obj) {
-            case ClusterMessages.Join ignored -> JOIN_MANIFEST;
-            case ClusterMessages.Welcome ignored -> WELCOME_MANIFEST;
-            case ClusterMessages.Leave ignored -> LEAVE_MANIFEST;
-            case ClusterMessages.Down ignored -> DOWN_MANIFEST;
-            case ClusterMessages.InitJoin ignored -> INIT_JOIN_MANIFEST;
-            case ClusterMessages.InitJoinAck ignored -> INIT_JOIN_ACK_MANIFEST;
-            case ClusterMessages.InitJoinNack ignored -> INIT_JOIN_NACK_MANIFEST;
+            case InternalClusterAction.Join ignored -> JOIN_MANIFEST;
+            case InternalClusterAction.Welcome ignored -> WELCOME_MANIFEST;
+            case ClusterUserAction.Leave ignored -> LEAVE_MANIFEST;
+            case ClusterUserAction.Down ignored -> DOWN_MANIFEST;
+            case ClusterUserAction.PrepareForShutdown ignored -> PREPARE_SHUTDOWN_MANIFEST;
+            case InternalClusterAction.InitJoin ignored -> INIT_JOIN_MANIFEST;
+            case InternalClusterAction.InitJoinAck ignored -> INIT_JOIN_ACK_MANIFEST;
+            case InternalClusterAction.InitJoinNack ignored -> INIT_JOIN_NACK_MANIFEST;
             case ClusterMessages.Heartbeat ignored -> HEARTBEAT_MANIFEST;
             case ClusterMessages.HeartbeatRsp ignored -> HEARTBEAT_RSP_MANIFEST;
-            case ClusterMessages.ExitingConfirmed ignored -> EXITING_CONFIRMED_MANIFEST;
-            case ClusterMessages.GossipStatus ignored -> GOSSIP_STATUS_MANIFEST;
-            case ClusterMessages.GossipEnvelope ignored -> GOSSIP_ENVELOPE_MANIFEST;
+            case InternalClusterAction.ExitingConfirmed ignored -> EXITING_CONFIRMED_MANIFEST;
+            case InternalClusterAction.GossipStatus ignored -> GOSSIP_STATUS_MANIFEST;
+            case InternalClusterAction.GossipEnvelope ignored -> GOSSIP_ENVELOPE_MANIFEST;
             default -> throw new IllegalArgumentException(
                     "Can't serialize object of type " + obj.getClass() + " in [" + getClass().getName() + "]");
         };
@@ -110,18 +122,19 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
     public byte[] toBinary(Object obj) {
         try {
             return switch (obj) {
-                case ClusterMessages.Join j -> encodeJoin(j);
-                case ClusterMessages.Welcome w -> encodeWelcome(w);
-                case ClusterMessages.Leave l -> encodeAddress(l.address());
-                case ClusterMessages.Down d -> encodeAddress(d.address());
-                case ClusterMessages.InitJoin ignored -> EMPTY_BYTES;
-                case ClusterMessages.InitJoinAck ack -> encodeInitJoinAck(ack.address());
-                case ClusterMessages.InitJoinNack nack -> encodeAddress(nack.address());
+                case InternalClusterAction.Join j -> encodeJoin(j);
+                case InternalClusterAction.Welcome w -> encodeWelcome(w);
+                case ClusterUserAction.Leave l -> encodeAddress(l.address());
+                case ClusterUserAction.Down d -> encodeAddress(d.address());
+                case ClusterUserAction.PrepareForShutdown ignored -> EMPTY_BYTES;
+                case InternalClusterAction.InitJoin ij -> encodeInitJoin(ij);
+                case InternalClusterAction.InitJoinAck ack -> encodeInitJoinAck(ack);
+                case InternalClusterAction.InitJoinNack nack -> encodeAddress(nack.address());
                 case ClusterMessages.Heartbeat hb -> encodeHeartbeat(hb);
                 case ClusterMessages.HeartbeatRsp rsp -> encodeHeartbeatRsp(rsp);
-                case ClusterMessages.ExitingConfirmed ec -> encodeUniqueAddress(ec.node());
-                case ClusterMessages.GossipStatus gs -> encodeGossipStatus(gs);
-                case ClusterMessages.GossipEnvelope ge -> encodeGossipEnvelope(ge);
+                case InternalClusterAction.ExitingConfirmed ec -> encodeUniqueAddress(ec.node());
+                case InternalClusterAction.GossipStatus gs -> encodeGossipStatus(gs);
+                case InternalClusterAction.GossipEnvelope ge -> encodeGossipEnvelope(ge);
                 default -> throw new IllegalArgumentException(
                         "Can't serialize object of type " + obj.getClass() + " in [" + getClass().getName() + "]");
             };
@@ -137,14 +150,15 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
             return switch (manifest) {
                 case JOIN_MANIFEST -> decodeJoin(in);
                 case WELCOME_MANIFEST -> decodeWelcome(in);
-                case LEAVE_MANIFEST -> new ClusterMessages.Leave(WireFormats.readAddressData(in));
-                case DOWN_MANIFEST -> new ClusterMessages.Down(WireFormats.readAddressData(in));
-                case INIT_JOIN_MANIFEST -> ClusterMessages.InitJoin.INSTANCE;
+                case LEAVE_MANIFEST -> new ClusterUserAction.Leave(WireFormats.readAddressData(in));
+                case DOWN_MANIFEST -> new ClusterUserAction.Down(WireFormats.readAddressData(in));
+                case PREPARE_SHUTDOWN_MANIFEST -> ClusterUserAction.PrepareForShutdown.INSTANCE;
+                case INIT_JOIN_MANIFEST -> decodeInitJoin(in);
                 case INIT_JOIN_ACK_MANIFEST -> decodeInitJoinAck(in);
-                case INIT_JOIN_NACK_MANIFEST -> new ClusterMessages.InitJoinNack(WireFormats.readAddressData(in));
+                case INIT_JOIN_NACK_MANIFEST -> new InternalClusterAction.InitJoinNack(WireFormats.readAddressData(in));
                 case HEARTBEAT_MANIFEST -> decodeHeartbeat(in);
                 case HEARTBEAT_RSP_MANIFEST -> decodeHeartbeatRsp(in);
-                case EXITING_CONFIRMED_MANIFEST -> new ClusterMessages.ExitingConfirmed(decodeUniqueAddress(in));
+                case EXITING_CONFIRMED_MANIFEST -> new InternalClusterAction.ExitingConfirmed(decodeUniqueAddress(in));
                 case GOSSIP_STATUS_MANIFEST -> decodeGossipStatus(in);
                 case GOSSIP_ENVELOPE_MANIFEST -> decodeGossipEnvelope(in);
                 default -> throw new NotSerializableException("Unknown cluster message manifest [" + manifest + "]");
@@ -194,7 +208,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
         return new UniqueAddress(addr, uid);
     }
 
-    private static byte[] encodeJoin(ClusterMessages.Join join) throws IOException {
+    private static byte[] encodeJoin(InternalClusterAction.Join join) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
         out.writeByteArray(1, encodeUniqueAddress(join.node()));
@@ -206,7 +220,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
         return baos.toByteArray();
     }
 
-    private static ClusterMessages.Join decodeJoin(CodedInputStream in) throws IOException {
+    private static InternalClusterAction.Join decodeJoin(CodedInputStream in) throws IOException {
         UniqueAddress node = null;
         Set<String> roles = new HashSet<>();
         String appVersion = "0.1.0";
@@ -224,31 +238,80 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
                 default -> in.skipField(tag);
             }
         }
-        return new ClusterMessages.Join(node, Set.copyOf(roles), appVersion);
+        return new InternalClusterAction.Join(node, Set.copyOf(roles), appVersion);
     }
 
-    private static byte[] encodeInitJoinAck(Address addr) throws IOException {
+    private static byte[] encodeInitJoin(InternalClusterAction.InitJoin ij) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
-        out.writeByteArray(1, encodeAddress(addr));
+        Config cfg = ij.configOfJoiningNode();
+        if (cfg != null && !cfg.isEmpty()) {
+            out.writeString(1, cfg.root().render(ConfigRenderOptions.concise()));
+        }
         out.flush();
         return baos.toByteArray();
     }
 
-    private static ClusterMessages.InitJoinAck decodeInitJoinAck(CodedInputStream in) throws IOException {
-        Address addr = null;
+    private static InternalClusterAction.InitJoin decodeInitJoin(CodedInputStream in) throws IOException {
+        Config cfg = ConfigFactory.empty();
         int tag;
         while ((tag = in.readTag()) != 0) {
             if (WireFormat.getTagFieldNumber(tag) == 1) {
-                int len = in.readRawVarint32();
-                int limit = in.pushLimit(len);
-                addr = WireFormats.readAddressData(in);
-                in.popLimit(limit);
+                String rendered = in.readString();
+                if (!rendered.isEmpty()) {
+                    cfg = ConfigFactory.parseString(rendered);
+                }
             } else {
                 in.skipField(tag);
             }
         }
-        return new ClusterMessages.InitJoinAck(addr);
+        return new InternalClusterAction.InitJoin(cfg);
+    }
+
+    private static byte[] encodeInitJoinAck(InternalClusterAction.InitJoinAck ack) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        out.writeByteArray(1, encodeAddress(ack.address()));
+        switch (ack.configCheck()) {
+            case InternalClusterAction.UncheckedConfig ignored -> out.writeInt32(2, CONFIG_CHECK_UNCHECKED);
+            case InternalClusterAction.IncompatibleConfig ignored -> out.writeInt32(2, CONFIG_CHECK_INCOMPATIBLE);
+            case InternalClusterAction.ConfigCheckUnsupportedByJoiningNode ignored ->
+                    out.writeInt32(2, CONFIG_CHECK_UNSUPPORTED);
+            case InternalClusterAction.CompatibleConfig cc -> {
+                out.writeInt32(2, CONFIG_CHECK_COMPATIBLE);
+                out.writeString(3, cc.clusterConfig().root().render(ConfigRenderOptions.concise()));
+            }
+        }
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    private static InternalClusterAction.InitJoinAck decodeInitJoinAck(CodedInputStream in) throws IOException {
+        Address addr = null;
+        int checkType = CONFIG_CHECK_UNCHECKED;
+        String configRendered = "";
+        int tag;
+        while ((tag = in.readTag()) != 0) {
+            switch (WireFormat.getTagFieldNumber(tag)) {
+                case 1 -> {
+                    int len = in.readRawVarint32();
+                    int limit = in.pushLimit(len);
+                    addr = WireFormats.readAddressData(in);
+                    in.popLimit(limit);
+                }
+                case 2 -> checkType = in.readInt32();
+                case 3 -> configRendered = in.readString();
+                default -> in.skipField(tag);
+            }
+        }
+        InternalClusterAction.ConfigCheck configCheck = switch (checkType) {
+            case CONFIG_CHECK_INCOMPATIBLE -> InternalClusterAction.IncompatibleConfig.INSTANCE;
+            case CONFIG_CHECK_UNSUPPORTED -> InternalClusterAction.ConfigCheckUnsupportedByJoiningNode.INSTANCE;
+            case CONFIG_CHECK_COMPATIBLE ->
+                    new InternalClusterAction.CompatibleConfig(ConfigFactory.parseString(configRendered));
+            default -> InternalClusterAction.UncheckedConfig.INSTANCE;
+        };
+        return new InternalClusterAction.InitJoinAck(addr, configCheck);
     }
 
     private static byte[] encodeHeartbeat(ClusterMessages.Heartbeat hb) throws IOException {
@@ -313,7 +376,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
         return new ClusterMessages.HeartbeatRsp(from, seq, ct);
     }
 
-    private static byte[] encodeWelcome(ClusterMessages.Welcome w) throws IOException {
+    private static byte[] encodeWelcome(InternalClusterAction.Welcome w) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
         out.writeByteArray(1, encodeUniqueAddress(w.from()));
@@ -322,7 +385,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
         return baos.toByteArray();
     }
 
-    private static ClusterMessages.Welcome decodeWelcome(CodedInputStream in) throws IOException {
+    private static InternalClusterAction.Welcome decodeWelcome(CodedInputStream in) throws IOException {
         UniqueAddress from = null;
         Gossip gossip = Gossip.EMPTY;
         int tag;
@@ -343,24 +406,22 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
                 default -> in.skipField(tag);
             }
         }
-        return new ClusterMessages.Welcome(from, gossip);
+        return new InternalClusterAction.Welcome(from, gossip);
     }
 
-    private static byte[] encodeGossipStatus(ClusterMessages.GossipStatus gs) throws IOException {
+    private static byte[] encodeGossipStatus(InternalClusterAction.GossipStatus gs) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
         out.writeByteArray(1, encodeUniqueAddress(gs.from()));
-        for (UniqueAddress ua : gs.seen()) {
-            out.writeByteArray(2, encodeUniqueAddress(ua));
-        }
+        out.writeByteArray(2, gs.seenDigest());
         out.writeByteArray(3, encodeVectorClock(gs.version()));
         out.flush();
         return baos.toByteArray();
     }
 
-    private static ClusterMessages.GossipStatus decodeGossipStatus(CodedInputStream in) throws IOException {
+    private static InternalClusterAction.GossipStatus decodeGossipStatus(CodedInputStream in) throws IOException {
         UniqueAddress from = null;
-        Set<UniqueAddress> seen = new HashSet<>();
+        byte[] seenDigest = EMPTY_BYTES;
         VectorClock vc = VectorClock.EMPTY;
         int tag;
         while ((tag = in.readTag()) != 0) {
@@ -371,12 +432,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
                     from = decodeUniqueAddress(in);
                     in.popLimit(limit);
                 }
-                case 2 -> {
-                    int len = in.readRawVarint32();
-                    int limit = in.pushLimit(len);
-                    seen.add(decodeUniqueAddress(in));
-                    in.popLimit(limit);
-                }
+                case 2 -> seenDigest = in.readByteArray();
                 case 3 -> {
                     int len = in.readRawVarint32();
                     int limit = in.pushLimit(len);
@@ -386,10 +442,10 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
                 default -> in.skipField(tag);
             }
         }
-        return new ClusterMessages.GossipStatus(from, vc, Set.copyOf(seen));
+        return new InternalClusterAction.GossipStatus(from, vc, seenDigest);
     }
 
-    private static byte[] encodeGossipEnvelope(ClusterMessages.GossipEnvelope ge) throws IOException {
+    private static byte[] encodeGossipEnvelope(InternalClusterAction.GossipEnvelope ge) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
         out.writeByteArray(1, encodeUniqueAddress(ge.from()));
@@ -399,7 +455,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
         return baos.toByteArray();
     }
 
-    private static ClusterMessages.GossipEnvelope decodeGossipEnvelope(CodedInputStream in) throws IOException {
+    private static InternalClusterAction.GossipEnvelope decodeGossipEnvelope(CodedInputStream in) throws IOException {
         UniqueAddress from = null;
         UniqueAddress to = null;
         Gossip gossip = Gossip.EMPTY;
@@ -427,7 +483,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
                 default -> in.skipField(tag);
             }
         }
-        return new ClusterMessages.GossipEnvelope(from, to, gossip);
+        return new InternalClusterAction.GossipEnvelope(from, to, gossip);
     }
 
     private static byte[] encodeGossip(Gossip g) throws IOException {

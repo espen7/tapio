@@ -18,20 +18,28 @@ import io.github.espen7.tapio.actor.AbstractExtensionId;
 import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSystem;
 import io.github.espen7.tapio.actor.Address;
+import io.github.espen7.tapio.actor.Deploy;
 import io.github.espen7.tapio.actor.ExtendedActorSystem;
 import io.github.espen7.tapio.actor.Extension;
 import io.github.espen7.tapio.actor.ExtensionId;
 import io.github.espen7.tapio.actor.ExtensionIdProvider;
+import io.github.espen7.tapio.actor.PoisonPill;
+import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.event.EventStream;
+import io.github.espen7.tapio.pattern.Patterns;
 import io.github.espen7.tapio.remote.AddressUidExtension;
 import io.github.espen7.tapio.remote.DefaultFailureDetectorRegistry;
 import io.github.espen7.tapio.remote.FailureDetector;
 import io.github.espen7.tapio.remote.FailureDetectorRegistry;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -77,7 +85,9 @@ public final class Cluster implements Extension {
     private final UniqueAddress selfUniqueAddress;
     private final ClusterReadView readView;
     private final FailureDetectorRegistry<Address> failureDetector;
-    private final ActorRef clusterCoreDaemon;
+    private final DowningProvider downingProvider;
+    private final ActorRef clusterDaemons;
+    private final ActorRef clusterCore;
     private final AtomicBoolean terminating = new AtomicBoolean(false);
 
     private Cluster(ExtendedActorSystem system) {
@@ -99,19 +109,48 @@ public final class Cluster implements Extension {
                         "Cannot instantiate FailureDetector [" + settings.FailureDetectorImplementationClass + "]", t);
             }
         });
-        system.systemActorOf(ClusterHeartbeatReceiver.props(selfUniqueAddress), "cluster-heartbeatReceiver");
-        this.clusterCoreDaemon = system.systemActorOf(
-                ClusterDaemon.props(settings, selfUniqueAddress, readView, failureDetector),
-                "cluster-core-daemon");
-        system.registerOnTermination(() -> terminating.set(true));
-        if (!settings.SeedNodes.isEmpty()) {
-            joinSeedNodes(settings.SeedNodes);
+        try {
+            this.downingProvider = system.dynamicAccess().createInstanceFor(
+                    settings.DowningProviderClassName,
+                    DowningProvider.class,
+                    List.of(Map.entry(ActorSystem.class, system)));
+        } catch (Throwable t) {
+            throw new ConfigurationException(
+                    "Cannot instantiate DowningProvider [" + settings.DowningProviderClassName + "]", t);
         }
+
+        JoinConfigCompatChecker joinConfigCompatChecker = JoinConfigCompatChecker.load(system, settings);
+        String dispatcher = (settings.UseDispatcher == null || settings.UseDispatcher.isEmpty())
+                ? Deploy.NoDispatcherGiven
+                : settings.UseDispatcher;
+        this.clusterDaemons = system.systemActorOf(
+                ClusterDaemon.props(this, joinConfigCompatChecker).withDispatcher(dispatcher),
+                "cluster");
+        try {
+            Object ref = Patterns.ask(
+                            clusterDaemons,
+                            InternalClusterAction.GetClusterCoreRef.INSTANCE,
+                            Duration.ofSeconds(10))
+                    .toCompletableFuture()
+                    .get(10, TimeUnit.SECONDS);
+            this.clusterCore = (ActorRef) ref;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while initializing ClusterCoreDaemon", e);
+        } catch (ExecutionException | TimeoutException e) {
+            throw new IllegalStateException("Failed to initialize ClusterCoreDaemon", e);
+        }
+        system.registerOnTermination(() -> terminating.set(true));
     }
 
     /** 返回集群配置。 */
     public ClusterSettings settings() {
         return settings;
+    }
+
+    /** 返回当前使用的 {@link DowningProvider}。 */
+    public DowningProvider downingProvider() {
+        return downingProvider;
     }
 
     /** 返回本节点唯一地址。 */
@@ -145,7 +184,7 @@ public final class Cluster implements Extension {
     }
 
     /** INTERNAL API：返回集群只读视图。 */
-    @io.github.espen7.tapio.annotation.InternalApi
+    @InternalApi
     public ClusterReadView readView() {
         return readView;
     }
@@ -190,7 +229,7 @@ public final class Cluster implements Extension {
                         "Subscribe to `ClusterDomainEvent` or subclasses, was [" + c + "]");
             }
         }
-        clusterCoreDaemon.tell(new ClusterDaemon.Subscribe(subscriber, initialStateMode, Set.of(to)), ActorRef.noSender);
+        clusterCore.tell(new InternalClusterAction.Subscribe(subscriber, initialStateMode, Set.of(to)), ActorRef.noSender);
     }
 
     /**
@@ -199,7 +238,7 @@ public final class Cluster implements Extension {
      * @param subscriber 订阅者 ActorRef
      */
     public void unsubscribe(ActorRef subscriber) {
-        clusterCoreDaemon.tell(new ClusterDaemon.Unsubscribe(subscriber, Optional.empty()), ActorRef.noSender);
+        clusterCore.tell(new InternalClusterAction.Unsubscribe(subscriber, Optional.empty()), ActorRef.noSender);
     }
 
     /**
@@ -209,7 +248,7 @@ public final class Cluster implements Extension {
      * @param to 事件类型
      */
     public void unsubscribe(ActorRef subscriber, Class<?> to) {
-        clusterCoreDaemon.tell(new ClusterDaemon.Unsubscribe(subscriber, Optional.of(to)), ActorRef.noSender);
+        clusterCore.tell(new InternalClusterAction.Unsubscribe(subscriber, Optional.of(to)), ActorRef.noSender);
     }
 
     /**
@@ -218,7 +257,7 @@ public final class Cluster implements Extension {
      * @param receiver 接收方 ActorRef
      */
     public void sendCurrentClusterState(ActorRef receiver) {
-        clusterCoreDaemon.tell(new ClusterDaemon.SendCurrentClusterState(receiver), ActorRef.noSender);
+        clusterCore.tell(new InternalClusterAction.SendCurrentClusterState(receiver), ActorRef.noSender);
     }
 
     private Address fillLocal(Address address) {
@@ -231,7 +270,7 @@ public final class Cluster implements Extension {
      * @param address 目标集群节点地址
      */
     public void join(Address address) {
-        clusterCoreDaemon.tell(new ClusterMessages.JoinTo(fillLocal(address)), ActorRef.noSender);
+        clusterCore.tell(new ClusterUserAction.JoinTo(fillLocal(address)), ActorRef.noSender);
     }
 
     /**
@@ -240,8 +279,8 @@ public final class Cluster implements Extension {
      * @param seedNodes 种子节点地址列表
      */
     public void joinSeedNodes(List<Address> seedNodes) {
-        clusterCoreDaemon.tell(
-                new ClusterMessages.JoinSeedNodes(seedNodes.stream().map(this::fillLocal).toList()),
+        clusterCore.tell(
+                new InternalClusterAction.JoinSeedNodes(seedNodes.stream().map(this::fillLocal).toList()),
                 ActorRef.noSender);
     }
 
@@ -251,7 +290,7 @@ public final class Cluster implements Extension {
      * @param address 目标节点地址
      */
     public void leave(Address address) {
-        clusterCoreDaemon.tell(new ClusterMessages.Leave(fillLocal(address)), ActorRef.noSender);
+        clusterCore.tell(new ClusterUserAction.Leave(fillLocal(address)), ActorRef.noSender);
     }
 
     /**
@@ -260,15 +299,40 @@ public final class Cluster implements Extension {
      * @param address 目标节点地址
      */
     public void down(Address address) {
-        clusterCoreDaemon.tell(new ClusterMessages.Down(fillLocal(address)), ActorRef.noSender);
+        clusterCore.tell(new ClusterUserAction.Down(fillLocal(address)), ActorRef.noSender);
     }
 
     /**
-     * 注册本节点成为 {@link MemberStatus#Up} 时的回调。
+     * 触发全集群优雅关闭准备流程，将当前 Up 成员过渡为 {@link MemberStatus#PreparingForShutdown} 并收敛至 {@link MemberStatus#ReadyForShutdown}。
+     */
+    public void prepareForFullClusterShutdown() {
+        clusterCore.tell(ClusterUserAction.PrepareForShutdown.INSTANCE, ActorRef.noSender);
+    }
+
+    /**
+     * 注册本节点成为 {@link MemberStatus#Up} 时触发的一次性回调。
      *
      * @param callback 回调逻辑
      */
     public void registerOnMemberUp(Runnable callback) {
-        clusterCoreDaemon.tell(new ClusterDaemon.RegisterOnMemberUp(callback), ActorRef.noSender);
+        clusterDaemons.tell(new InternalClusterAction.AddOnMemberUpListener(callback), ActorRef.noSender);
+    }
+
+    /**
+     * 注册本节点成为 {@link MemberStatus#Removed}（或关闭）时触发的一次性回调。
+     *
+     * @param callback 回调逻辑
+     */
+    public void registerOnMemberRemoved(Runnable callback) {
+        clusterDaemons.tell(new InternalClusterAction.AddOnMemberRemovedListener(callback), ActorRef.noSender);
+    }
+
+    /**
+     * 关闭本节点的集群扩展守护进程，停止集群心跳与 Gossip 交互。
+     */
+    public void shutdown() {
+        if (terminating.compareAndSet(false, true)) {
+            clusterDaemons.tell(PoisonPill.getInstance(), ActorRef.noSender);
+        }
     }
 }

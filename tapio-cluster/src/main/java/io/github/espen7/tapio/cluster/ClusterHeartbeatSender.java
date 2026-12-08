@@ -13,11 +13,11 @@
 package io.github.espen7.tapio.cluster;
 
 import io.github.espen7.tapio.actor.AbstractLoggingActor;
-import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSelection;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.Cancellable;
 import io.github.espen7.tapio.actor.Props;
+import io.github.espen7.tapio.actor.RootActorPath;
 import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.dispatch.RequiresMessageQueue;
 import io.github.espen7.tapio.dispatch.UnboundedMessageQueueSemantics;
@@ -37,10 +37,6 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class ClusterHeartbeatSender extends AbstractLoggingActor
         implements RequiresMessageQueue<UnboundedMessageQueueSemantics> {
 
-    /** 通知发送器当前活跃成员列表变更。 */
-    public record UpdateHeartbeatTargets(Set<UniqueAddress> members) {
-    }
-
     private enum HeartbeatTick {
         INSTANCE
     }
@@ -48,27 +44,20 @@ public final class ClusterHeartbeatSender extends AbstractLoggingActor
     private record ExpectedFirstHeartbeat(UniqueAddress from) {
     }
 
+    private final Cluster cluster;
     private final ClusterSettings settings;
     private final UniqueAddress selfUniqueAddress;
     private final FailureDetectorRegistry<Address> failureDetector;
     private final Cancellable heartbeatTask;
     private final AtomicLong seqNr = new AtomicLong(0L);
+    private final Set<UniqueAddress> allMembers = new HashSet<>();
     private Set<UniqueAddress> activeTargets = Set.of();
 
-    /**
-     * 构造心跳发送器。
-     *
-     * @param settings 集群配置
-     * @param selfUniqueAddress 本节点唯一地址
-     * @param failureDetector 失效检测器注册表
-     */
-    public ClusterHeartbeatSender(
-            ClusterSettings settings,
-            UniqueAddress selfUniqueAddress,
-            FailureDetectorRegistry<Address> failureDetector) {
-        this.settings = settings;
-        this.selfUniqueAddress = selfUniqueAddress;
-        this.failureDetector = failureDetector;
+    private ClusterHeartbeatSender(Cluster cluster) {
+        this.cluster = cluster;
+        this.settings = cluster.settings();
+        this.selfUniqueAddress = cluster.selfUniqueAddress();
+        this.failureDetector = cluster.failureDetector();
         this.heartbeatTask = getContext().system().scheduler().scheduleWithFixedDelay(
                 settings.HeartbeatInterval,
                 settings.HeartbeatInterval,
@@ -78,19 +67,29 @@ public final class ClusterHeartbeatSender extends AbstractLoggingActor
                 getSelf());
     }
 
-    /** 创建 {@link Props}。 */
-    public static Props props(
-            ClusterSettings settings,
-            UniqueAddress selfUniqueAddress,
-            FailureDetectorRegistry<Address> failureDetector) {
-        return Props.create(ClusterHeartbeatSender.class,
-                () -> new ClusterHeartbeatSender(settings, selfUniqueAddress, failureDetector));
+    /**
+     * 创建 {@link ClusterHeartbeatSender} 的 {@link Props}。
+     *
+     * @param cluster 所属 {@link Cluster} 扩展实例
+     * @return Actor {@link Props}
+     */
+    public static Props props(Cluster cluster) {
+        return Props.create(ClusterHeartbeatSender.class, () -> new ClusterHeartbeatSender(cluster));
+    }
+
+    @Override
+    public void preStart() {
+        cluster.subscribe(
+                getSelf(),
+                ClusterEvent.SubscriptionInitialStateMode.InitialStateAsSnapshot,
+                ClusterEvent.MemberEvent.class);
     }
 
     @Override
     public void postStop() throws Exception {
-        super.postStop();
         heartbeatTask.cancel();
+        cluster.unsubscribe(getSelf());
+        super.postStop();
     }
 
     @Override
@@ -107,11 +106,29 @@ public final class ClusterHeartbeatSender extends AbstractLoggingActor
                         failureDetector.heartbeat(msg.from().address());
                     }
                 })
-                .match(UpdateHeartbeatTargets.class, msg -> updateTargets(msg.members()))
+                .match(ClusterEvent.CurrentClusterState.class, state -> {
+                    allMembers.clear();
+                    for (Member m : state.members()) {
+                        if (m.status() != MemberStatus.Removed) {
+                            allMembers.add(m.uniqueAddress());
+                        }
+                    }
+                    updateTargets();
+                })
+                .match(ClusterEvent.MemberRemoved.class, removed -> {
+                    if (allMembers.remove(removed.member().uniqueAddress())) {
+                        updateTargets();
+                    }
+                })
+                .match(ClusterEvent.MemberEvent.class, ev -> {
+                    if (allMembers.add(ev.member().uniqueAddress())) {
+                        updateTargets();
+                    }
+                })
                 .build();
     }
 
-    private void updateTargets(Set<UniqueAddress> allMembers) {
+    private void updateTargets() {
         List<UniqueAddress> sorted = new ArrayList<>(allMembers);
         Collections.sort(sorted);
         int selfIdx = sorted.indexOf(selfUniqueAddress);
@@ -145,7 +162,10 @@ public final class ClusterHeartbeatSender extends AbstractLoggingActor
                         getSelf());
             }
             ActorSelection sel = getContext().actorSelection(
-                    target.address() + "/system/cluster-heartbeatReceiver");
+                    new RootActorPath(target.address())
+                            .child("system")
+                            .child("cluster")
+                            .child("heartbeatReceiver"));
             sel.tell(new ClusterMessages.Heartbeat(selfUniqueAddress.address(), seq, now), getSelf());
         }
     }
