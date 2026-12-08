@@ -109,6 +109,15 @@ public class NettyTransport implements Transport {
         return settings.MaxFrameSize;
     }
 
+    /**
+     * INTERNAL API：返回此传输底层实际绑定的地址。
+     *
+     * @return 实际绑定地址，尚未监听时返回 {@code null}
+     */
+    public Address boundAddress() {
+        return boundAddress;
+    }
+
     @Override
     public CompletionStage<ListenResult> listen() {
         CompletableFuture<ListenResult> resultFuture = new CompletableFuture<>();

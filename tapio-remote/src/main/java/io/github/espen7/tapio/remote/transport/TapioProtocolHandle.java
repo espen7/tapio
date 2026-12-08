@@ -13,43 +13,48 @@
 package io.github.espen7.tapio.remote.transport;
 
 import com.google.protobuf.ByteString;
+import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.event.LoggingAdapter;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * INTERNAL API：Tapio 协议层的逻辑关联句柄，封装握手信息并透传 PDU 读写。
+ * INTERNAL API：Tapio 协议层的逻辑关联句柄，委托 {@link ProtocolStateActor} 管理协议关闭并通过底层句柄透传载荷。
  */
 @InternalApi
-public final class TapioProtocolHandle implements AssociationHandle {
-    private final Address localAddress;
-    private final Address remoteAddress;
+public final class TapioProtocolHandle extends AbstractTransportAdapterHandle {
+
     private final CompletableFuture<HandleEventListener> readHandlerPromise;
-    private final AssociationHandle wrappedHandle;
     private final TapioPduCodec.HandshakeInfo handshakeInfo;
+    private final ActorRef stateActor;
+    private volatile AtomicBoolean inboundMessageDispatched = new AtomicBoolean(false);
 
     /**
      * 构造协议句柄。
      *
-     * @param localAddress 本地地址（含协议 scheme）
-     * @param remoteAddress 远端地址（含协议 scheme）
+     * @param originalLocalAddress 底层本地地址
+     * @param originalRemoteAddress 底层远端地址
      * @param readHandlerPromise 入站载荷监听器 promise
      * @param wrappedHandle 底层传输句柄
      * @param handshakeInfo 对端握手信息
+     * @param stateActor 关联的 {@link ProtocolStateActor}
+     * @param addedSchemeIdentifier 协议 scheme 前缀
      */
     public TapioProtocolHandle(
-            Address localAddress,
-            Address remoteAddress,
+            Address originalLocalAddress,
+            Address originalRemoteAddress,
             CompletableFuture<HandleEventListener> readHandlerPromise,
             AssociationHandle wrappedHandle,
-            TapioPduCodec.HandshakeInfo handshakeInfo) {
-        this.localAddress = localAddress;
-        this.remoteAddress = remoteAddress;
+            TapioPduCodec.HandshakeInfo handshakeInfo,
+            ActorRef stateActor,
+            String addedSchemeIdentifier) {
+        super(originalLocalAddress, originalRemoteAddress, wrappedHandle, addedSchemeIdentifier);
         this.readHandlerPromise = readHandlerPromise;
-        this.wrappedHandle = wrappedHandle;
         this.handshakeInfo = handshakeInfo;
+        this.stateActor = stateActor;
     }
 
     /**
@@ -61,14 +66,22 @@ public final class TapioProtocolHandle implements AssociationHandle {
         return handshakeInfo;
     }
 
-    @Override
-    public Address localAddress() {
-        return localAddress;
+    /**
+     * 返回是否已有业务消息经此句柄派发至本地节点。
+     *
+     * @return 共享原子标志
+     */
+    public AtomicBoolean inboundMessageDispatched() {
+        return inboundMessageDispatched;
     }
 
-    @Override
-    public Address remoteAddress() {
-        return remoteAddress;
+    /**
+     * 设置共享的入站派发原子标志（用于被动只读句柄接管时延续统计状态）。
+     *
+     * @param inboundMessageDispatched 原子标志
+     */
+    public void setInboundMessageDispatched(AtomicBoolean inboundMessageDispatched) {
+        this.inboundMessageDispatched = inboundMessageDispatched;
     }
 
     @Override
@@ -83,19 +96,18 @@ public final class TapioProtocolHandle implements AssociationHandle {
 
     @Override
     public void disassociate(String reason, LoggingAdapter log) {
-        disassociate(Unknown.INSTANCE, reason, log);
+        super.disassociate(reason, log);
+        stateActor.tell(new ActorTransportAdapter.DisassociateUnderlying(Unknown.INSTANCE), ActorRef.noSender);
     }
 
     /**
-     * 向对端发送指定原因的 Disassociate PDU 并关闭底层句柄。
+     * 向协议状态机发送指定原因的断开指令。
      *
      * @param info 断开原因
-     * @param reason 日志原因描述
      * @param log 日志适配器
      */
-    public void disassociate(DisassociateInfo info, String reason, LoggingAdapter log) {
-        AssociationHandle.super.disassociate(reason, log);
-        wrappedHandle.write(TapioPduCodec.constructDisassociate(info));
-        wrappedHandle.disassociate(reason, log);
+    public void disassociate(DisassociateInfo info, LoggingAdapter log) {
+        super.disassociate(info.toString(), log);
+        stateActor.tell(new ActorTransportAdapter.DisassociateUnderlying(info), ActorRef.noSender);
     }
 }

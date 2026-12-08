@@ -21,13 +21,19 @@ import io.github.espen7.tapio.actor.ActorRefProvider;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.InternalActorRef;
 import io.github.espen7.tapio.annotation.InternalApi;
+import io.github.espen7.tapio.remote.Ack;
+import io.github.espen7.tapio.remote.HasSequenceNumber;
+import io.github.espen7.tapio.remote.SeqNo;
 import io.github.espen7.tapio.remote.WireFormats;
 import io.github.espen7.tapio.serialization.Serialization;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * INTERNAL API：Tapio 协议数据单元（PDU）编解码器。
@@ -80,14 +86,28 @@ public final class TapioPduCodec {
      * @param recipientAddress 接收方地址
      * @param serializedMessage 序列化后的消息载荷
      * @param senderOption 可选发送方引用
-     * @param seq 可选可靠投递序号
+     * @param rawSeq 可选原始可靠投递序号
      */
     public record DecodedMessage(
             InternalActorRef recipient,
             Address recipientAddress,
             WireFormats.SerializedMessage serializedMessage,
             Optional<ActorRef> senderOption,
-            Optional<Long> seq) {
+            Optional<SeqNo> rawSeq) implements HasSequenceNumber {
+
+        /**
+         * 判断该消息是否启用了可靠系统消息顺序保证。
+         *
+         * @return 携带顺序号时返回 {@code true}
+         */
+        public boolean reliableDeliveryEnabled() {
+            return rawSeq.isPresent();
+        }
+
+        @Override
+        public SeqNo seq() {
+            return rawSeq.orElseThrow();
+        }
     }
 
     /**
@@ -96,7 +116,7 @@ public final class TapioPduCodec {
      * @param ack 可选确认信息
      * @param message 可选业务消息
      */
-    public record DecodedContainer(Optional<WireFormats.AcknowledgementInfo> ack, Optional<DecodedMessage> message) {
+    public record DecodedContainer(Optional<Ack> ack, Optional<DecodedMessage> message) {
     }
 
     /**
@@ -222,15 +242,19 @@ public final class TapioPduCodec {
             ActorRef recipient,
             WireFormats.SerializedMessage serializedMessage,
             Optional<ActorRef> senderOption,
-            Optional<Long> seq,
-            Optional<WireFormats.AcknowledgementInfo> ackOption) {
+            Optional<SeqNo> seqOpt,
+            Optional<Ack> ackOption) {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             CodedOutputStream out = CodedOutputStream.newInstance(baos);
             if (ackOption.isPresent()) {
+                Ack ack = ackOption.get();
+                List<Long> nacks = ack.nacks().stream().map(SeqNo::rawValue).toList();
+                WireFormats.AcknowledgementInfo ackInfo =
+                        new WireFormats.AcknowledgementInfo(ack.cumulativeAck().rawValue(), nacks);
                 ByteArrayOutputStream ackBaos = new ByteArrayOutputStream();
                 CodedOutputStream ackOut = CodedOutputStream.newInstance(ackBaos);
-                ackOption.get().writeTo(ackOut);
+                ackInfo.writeTo(ackOut);
                 ackOut.flush();
                 out.writeByteArray(1, ackBaos.toByteArray());
             }
@@ -240,7 +264,7 @@ public final class TapioPduCodec {
                 senderPath = Serialization.serializedActorPath(senderOption.get());
             }
             WireFormats.RemoteEnvelope env = new WireFormats.RemoteEnvelope(
-                    recipientPath, serializedMessage, senderPath, seq.orElse(null));
+                    recipientPath, serializedMessage, senderPath, seqOpt.map(SeqNo::rawValue).orElse(null));
             ByteArrayOutputStream envBaos = new ByteArrayOutputStream();
             CodedOutputStream envOut = CodedOutputStream.newInstance(envBaos);
             env.writeTo(envOut);
@@ -259,13 +283,16 @@ public final class TapioPduCodec {
      * @param ack 确认信息
      * @return 编码后的容器字节串
      */
-    public static ByteString constructPureAck(WireFormats.AcknowledgementInfo ack) {
+    public static ByteString constructPureAck(Ack ack) {
         try {
+            List<Long> nacks = ack.nacks().stream().map(SeqNo::rawValue).toList();
+            WireFormats.AcknowledgementInfo ackInfo =
+                    new WireFormats.AcknowledgementInfo(ack.cumulativeAck().rawValue(), nacks);
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             CodedOutputStream out = CodedOutputStream.newInstance(baos);
             ByteArrayOutputStream ackBaos = new ByteArrayOutputStream();
             CodedOutputStream ackOut = CodedOutputStream.newInstance(ackBaos);
-            ack.writeTo(ackOut);
+            ackInfo.writeTo(ackOut);
             ackOut.flush();
             out.writeByteArray(1, ackBaos.toByteArray());
             out.flush();
@@ -286,7 +313,7 @@ public final class TapioPduCodec {
     public static DecodedContainer decodeMessage(ByteString raw, ActorRefProvider provider, Address localAddress) {
         try {
             CodedInputStream in = raw.newCodedInput();
-            Optional<WireFormats.AcknowledgementInfo> ack = Optional.empty();
+            Optional<Ack> ack = Optional.empty();
             WireFormats.RemoteEnvelope envelope = null;
             int tag;
             while ((tag = in.readTag()) != 0) {
@@ -294,7 +321,12 @@ public final class TapioPduCodec {
                     case 1 -> {
                         int len = in.readRawVarint32();
                         int limit = in.pushLimit(len);
-                        ack = Optional.of(WireFormats.AcknowledgementInfo.parseFrom(in));
+                        WireFormats.AcknowledgementInfo ackInfo = WireFormats.AcknowledgementInfo.parseFrom(in);
+                        Set<SeqNo> nackSet = new HashSet<>(ackInfo.nacks().size());
+                        for (Long n : ackInfo.nacks()) {
+                            nackSet.add(new SeqNo(n));
+                        }
+                        ack = Optional.of(new Ack(new SeqNo(ackInfo.cumulativeAck()), nackSet));
                         in.popLimit(limit);
                     }
                     case 2 -> {
@@ -318,7 +350,7 @@ public final class TapioPduCodec {
                     recipient.path().address(),
                     envelope.message(),
                     sender,
-                    Optional.ofNullable(envelope.seq()));
+                    Optional.ofNullable(envelope.seq()).map(SeqNo::new));
             return new DecodedContainer(ack, Optional.of(msg));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
