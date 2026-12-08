@@ -28,14 +28,14 @@ import java.util.function.Predicate;
  * <p>INTERNAL API。</p>
  */
 @InternalApi
-final class StashSupport {
+public final class StashSupport {
     private final ActorCell cell;
     private final ActorRef self;
     private final int capacity;
     private final DequeBasedMessageQueueSemantics mailbox;
     private final List<Envelope> theStash = new ArrayList<>();
 
-    StashSupport(ActorContext context, ActorRef self) {
+    public StashSupport(ActorContext context, ActorRef self) {
         this.cell = (ActorCell) context;
         this.self = self;
         this.capacity = context.system().mailboxes().stashCapacity(context.props().dispatcher(), context.props().mailbox());
@@ -51,7 +51,7 @@ final class StashSupport {
         }
     }
 
-    void stash() {
+    public void stash() {
         Envelope currMsg = cell.currentMessage();
         if (!theStash.isEmpty() && currMsg == theStash.getLast()) {
             throw new IllegalStateException("Can't stash the same message " + currMsg + " more than once");
@@ -64,7 +64,7 @@ final class StashSupport {
         }
     }
 
-    void unstash() {
+    public void unstash() {
         if (!theStash.isEmpty()) {
             try {
                 enqueueFirst(theStash.getFirst());
@@ -74,11 +74,11 @@ final class StashSupport {
         }
     }
 
-    void unstashAll() {
+    public void unstashAll() {
         unstashAll(ignored -> true);
     }
 
-    void unstashAll(Predicate<Object> filterPredicate) {
+    public void unstashAll(Predicate<Object> filterPredicate) {
         try {
             for (int i = theStash.size() - 1; i >= 0; i--) {
                 Envelope envelope = theStash.get(i);

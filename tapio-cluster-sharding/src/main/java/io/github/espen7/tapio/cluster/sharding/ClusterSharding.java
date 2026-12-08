@@ -31,7 +31,6 @@ import io.github.espen7.tapio.cluster.sharding.internal.LeastShardAllocationStra
 import io.github.espen7.tapio.cluster.sharding.internal.RememberEntitiesStore;
 import io.github.espen7.tapio.cluster.singleton.ClusterSingletonManager;
 import io.github.espen7.tapio.cluster.singleton.ClusterSingletonManagerSettings;
-import io.github.espen7.tapio.coordination.lease.LeaseUsageSettings;
 import io.github.espen7.tapio.pattern.Patterns;
 
 import java.net.URLEncoder;
@@ -128,7 +127,7 @@ public final class ClusterSharding implements Extension {
                     region = existing.get();
                 } else {
                     ActorRef shardReplicator = replicator(cmd.settings().role());
-                    ActorRef coordinatorReplicator = replicator(cmd.settings().coordinatorSingletonSettings().role());
+                    ActorRef coordinatorReplicator = replicator(cmd.settings().coordinatorSingletonRole());
                     RememberEntitiesStore.Provider rememberProvider = cmd.settings().rememberEntities()
                             ? new DDataRememberEntitiesProvider(
                                     cmd.typeName(), cmd.settings(), majorityMinCap, shardReplicator)
@@ -190,18 +189,8 @@ public final class ClusterSharding implements Extension {
                 return;
             }
             ClusterSingletonManagerSettings singletonSettings = settings.coordinatorSingletonSettings()
-                    .withSingletonName("singleton");
-            if (singletonSettings.leaseUsageSettings().isEmpty()
-                    && getContext().getSystem().settings().config().hasPath("tapio.cluster.sharding.use-lease")) {
-                String leaseImpl = getContext().getSystem().settings().config()
-                        .getString("tapio.cluster.sharding.use-lease");
-                if (leaseImpl != null && !leaseImpl.isBlank()) {
-                    Duration retry = getContext().getSystem().settings().config()
-                            .getDuration("tapio.cluster.sharding.lease-retry-interval");
-                    singletonSettings = singletonSettings.withLeaseUsageSettings(
-                            new LeaseUsageSettings(leaseImpl, retry));
-                }
-            }
+                    .withSingletonName("singleton")
+                    .withRole(settings.coordinatorSingletonRole());
             Props coordinatorProps = ShardCoordinator.props(
                     typeName,
                     settings,

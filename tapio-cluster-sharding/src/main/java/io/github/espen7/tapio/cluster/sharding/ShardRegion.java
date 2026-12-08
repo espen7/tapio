@@ -13,11 +13,14 @@
 package io.github.espen7.tapio.cluster.sharding;
 
 import io.github.espen7.tapio.actor.AbstractLoggingActor;
+import io.github.espen7.tapio.actor.AbstractLoggingActorWithTimers;
 import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.Cancellable;
+import io.github.espen7.tapio.actor.CoordinatedShutdown;
 import io.github.espen7.tapio.actor.DeadLetterSuppression;
 import io.github.espen7.tapio.actor.Deploy;
+import io.github.espen7.tapio.actor.Dropped;
 import io.github.espen7.tapio.actor.Props;
 import io.github.espen7.tapio.actor.Terminated;
 import io.github.espen7.tapio.annotation.InternalApi;
@@ -26,6 +29,9 @@ import io.github.espen7.tapio.cluster.ClusterEvent;
 import io.github.espen7.tapio.cluster.Member;
 import io.github.espen7.tapio.cluster.MemberStatus;
 import io.github.espen7.tapio.cluster.sharding.internal.RememberEntitiesStore;
+import io.github.espen7.tapio.cluster.sharding.internal.RememberEntityStarterManager;
+import io.github.espen7.tapio.util.MessageBuffer;
+import io.github.espen7.tapio.util.MessageBufferMap;
 
 import java.io.Serializable;
 import java.net.URLEncoder;
@@ -127,7 +133,7 @@ public final class ShardRegion extends AbstractLoggingActor {
     public record StartEntityAck(String entityId, String shardId) implements ClusterShardingSerializable {
     }
 
-    /** 触发优雅下线：向协调器交还所有分片。 */
+    /** 触发优雅下线：向协调器或本地分片交还所有分片。 */
     public enum GracefulShutdown {
         INSTANCE
     }
@@ -173,9 +179,124 @@ public final class ShardRegion extends AbstractLoggingActor {
     public record CurrentShardRegionState(Set<ShardState> shards) {
     }
 
-    /** INTERNAL API：Shard 在 HandOff 期间收到的消息回退给 Region 重缓冲。 */
+    /** INTERNAL API：分片完成租约获取与记住实体加载后发回 Region 的就绪通知。 */
     @InternalApi
-    record HandOffBufferedMessage(String shardId, Object message, ActorRef sender) {
+    public record ShardInitialized(String shardId) {
+    }
+
+    /** INTERNAL API：崩溃后经退避重新启动分片的内部消息。 */
+    @InternalApi
+    public record RestartShard(String shardId) {
+    }
+
+    /** INTERNAL API：活动分片数变化通知。 */
+    @InternalApi
+    public record ShardsUpdated(int activeShards) implements DeadLetterSuppression {
+    }
+
+    /**
+     * INTERNAL API：在分片 HandOff 阶段向活动实体发送停止消息，超时未停则强制终止的辅助 Actor。
+     */
+    @InternalApi
+    public static final class HandOffStopper extends AbstractLoggingActorWithTimers {
+
+        private enum StopTimeout {
+            INSTANCE
+        }
+
+        private enum StopTimeoutWarning {
+            INSTANCE
+        }
+
+        private static final Duration STOP_TIMEOUT_WARNING_AFTER = Duration.ofSeconds(5);
+
+        /**
+         * 创建 {@link HandOffStopper} 的本地部署 {@link Props}。
+         */
+        public static Props props(
+                String typeName,
+                String shard,
+                ActorRef replyTo,
+                Set<ActorRef> entities,
+                Object stopMessage,
+                Duration handoffTimeout) {
+            return Props.create(HandOffStopper.class, () -> new HandOffStopper(
+                    typeName, shard, replyTo, entities, stopMessage, handoffTimeout)).withDeploy(Deploy.local);
+        }
+
+        private final String typeName;
+        private final String shard;
+        private final ActorRef replyTo;
+        private final Object stopMessage;
+        private final Duration entityHandOffTimeout;
+        private final Set<ActorRef> remaining;
+
+        private HandOffStopper(
+                String typeName,
+                String shard,
+                ActorRef replyTo,
+                Set<ActorRef> entities,
+                Object stopMessage,
+                Duration handoffTimeout) {
+            this.typeName = typeName;
+            this.shard = shard;
+            this.replyTo = replyTo;
+            this.stopMessage = stopMessage;
+            Duration minus5 = handoffTimeout.minusSeconds(5);
+            this.entityHandOffTimeout = minus5.compareTo(Duration.ofSeconds(1)) >= 0
+                    ? minus5
+                    : Duration.ofSeconds(1);
+            this.remaining = new HashSet<>(entities);
+
+            getTimers().startSingleTimer(StopTimeoutWarning.INSTANCE, StopTimeoutWarning.INSTANCE,
+                    STOP_TIMEOUT_WARNING_AFTER);
+            getTimers().startSingleTimer(StopTimeout.INSTANCE, StopTimeout.INSTANCE, entityHandOffTimeout);
+
+            for (ActorRef entity : entities) {
+                getContext().watch(entity);
+                entity.tell(stopMessage, getSelf());
+            }
+        }
+
+        @Override
+        public Receive createReceive() {
+            return receiveBuilder()
+                    .match(Terminated.class, t -> {
+                        remaining.remove(t.actor());
+                        if (remaining.isEmpty()) {
+                            replyTo.tell(new ShardCoordinator.Internal.ShardStopped(shard), getSelf());
+                            getContext().stop(getSelf());
+                        }
+                    })
+                    .match(StopTimeoutWarning.class, ignored -> {
+                        String suffix = CoordinatedShutdown.get(getContext().getSystem())
+                                .getShutdownReason().isPresent()
+                                ? ""
+                                : "Waiting additional [" + entityHandOffTimeout.minus(STOP_TIMEOUT_WARNING_AFTER)
+                                        + "] before stopping the remaining entities.";
+                        log().warning(
+                                typeName + ": [" + remaining.size() + "] of the entities in shard [{}] not stopped after [{}]. "
+                                        + "Maybe the handOffStopMessage [{}] is not handled? {}",
+                                shard,
+                                STOP_TIMEOUT_WARNING_AFTER,
+                                stopMessage.getClass().getName(),
+                                suffix);
+                    })
+                    .match(StopTimeout.class, ignored -> {
+                        log().warning(
+                                typeName + ": HandOffStopMessage [{}] is not handled by some of the entities in shard [{}] after [{}], "
+                                        + "stopping the remaining [{}] entities.",
+                                stopMessage.getClass().getName(),
+                                shard,
+                                entityHandOffTimeout,
+                                remaining.size());
+                        getTimers().cancel(StopTimeoutWarning.INSTANCE);
+                        for (ActorRef ref : List.copyOf(remaining)) {
+                            getContext().stop(ref);
+                        }
+                    })
+                    .build();
+        }
     }
 
     private enum RegisterTick implements DeadLetterSuppression {
@@ -184,9 +305,6 @@ public final class ShardRegion extends AbstractLoggingActor {
 
     private enum RetryTick implements DeadLetterSuppression {
         INSTANCE
-    }
-
-    private record BufferedMessage(Object message, ActorRef sender) {
     }
 
     @InternalApi
@@ -242,19 +360,22 @@ public final class ShardRegion extends AbstractLoggingActor {
     private final Object handOffStopMessage;
     private final RememberEntitiesStore.Provider rememberEntitiesProvider;
     private final Cluster cluster;
+    private final ActorRef rememberEntityStarterManager;
 
     private final NavigableSet<Member> membersByAge = new TreeSet<>(AGE_ORDERING);
     private final Map<ActorRef, Set<String>> regions = new HashMap<>();
     private final Map<String, ActorRef> regionByShard = new HashMap<>();
-    private final Map<String, List<BufferedMessage>> shardBuffers = new HashMap<>();
+    private final MessageBufferMap<String> shardBuffers = new MessageBufferMap<>();
     private final Map<String, ActorRef> shards = new HashMap<>();
     private final Map<ActorRef, String> shardsByRef = new HashMap<>();
+    private final Set<String> startingShards = new HashSet<>();
     private final Set<ActorRef> handingOff = new HashSet<>();
 
     private ActorRef coordinator;
     private Cancellable retryTask;
     private boolean gracefulShutdownInProgress = false;
-    private int totalBufferSize = 0;
+    private boolean preparingForShutdown = false;
+    private boolean loggedFullBufferWarning = false;
 
     public ShardRegion(
             String typeName,
@@ -272,6 +393,11 @@ public final class ShardRegion extends AbstractLoggingActor {
         this.handOffStopMessage = handOffStopMessage;
         this.rememberEntitiesProvider = rememberEntitiesProvider;
         this.cluster = Cluster.get(getContext().getSystem());
+        this.rememberEntityStarterManager = (!isProxyOnly() && rememberEntitiesProvider != null)
+                ? getContext().actorOf(
+                        RememberEntityStarterManager.props(getSelf(), settings),
+                        "RememberEntityStarterManager")
+                : null;
     }
 
     private boolean isProxyOnly() {
@@ -305,7 +431,11 @@ public final class ShardRegion extends AbstractLoggingActor {
                 .match(ClusterEvent.CurrentClusterState.class, this::receiveInitialState)
                 .match(ClusterEvent.MemberUp.class, m -> addMember(m.member()))
                 .match(ClusterEvent.MemberRemoved.class, m -> removeMember(m.member()))
-                .match(ClusterEvent.MemberEvent.class, ignored -> { })
+                .match(ClusterEvent.MemberPreparingForShutdown.class, ignored -> markPreparingForShutdown())
+                .match(ClusterEvent.MemberReadyForShutdown.class, ignored -> markPreparingForShutdown())
+                .match(ClusterEvent.MemberEvent.class, ignored -> {
+                })
+                .match(ShardInitialized.class, si -> initializeShard(si.shardId(), getSender()))
                 .match(RegisterTick.class, ignored -> register())
                 .match(RetryTick.class, ignored -> onRetryTick())
                 .match(ShardCoordinator.Internal.RegisterAck.class, this::receiveRegisterAck)
@@ -314,6 +444,8 @@ public final class ShardRegion extends AbstractLoggingActor {
                 .match(ShardCoordinator.Internal.HostShard.class, this::receiveHostShard)
                 .match(ShardCoordinator.Internal.BeginHandOff.class, this::receiveBeginHandOff)
                 .match(ShardCoordinator.Internal.HandOff.class, this::receiveHandOff)
+                .match(ShardCoordinator.Internal.ShardStopped.class, ignored -> {
+                })
                 .match(Terminated.class, this::receiveTerminated)
                 .match(GracefulShutdown.class, ignored -> startGracefulShutdown())
                 .match(GetCurrentRegions.class, ignored -> handleGetCurrentRegions())
@@ -325,9 +457,16 @@ public final class ShardRegion extends AbstractLoggingActor {
                         getSender().tell(new ClusterShardingStats(Map.of()), getSelf());
                     }
                 })
-                .match(HandOffBufferedMessage.class, this::rebufferHandOffMessage)
+                .match(RestartShard.class, this::deliverMessage)
                 .matchAny(this::deliverMessage)
                 .build();
+    }
+
+    private void markPreparingForShutdown() {
+        if (!preparingForShutdown) {
+            log().info("{}. preparing for shutdown", typeName);
+            preparingForShutdown = true;
+        }
     }
 
     private void receiveInitialState(ClusterEvent.CurrentClusterState state) {
@@ -372,10 +511,6 @@ public final class ShardRegion extends AbstractLoggingActor {
         return settings.role().map(m::hasRole).orElse(true);
     }
 
-    private Optional<ActorRef> coordinatorSelectionTarget() {
-        return Optional.empty();
-    }
-
     private void register() {
         if (coordinator != null || membersByAge.isEmpty()) {
             return;
@@ -394,11 +529,15 @@ public final class ShardRegion extends AbstractLoggingActor {
     private void onRetryTick() {
         if (coordinator == null) {
             register();
-        } else if (!shardBuffers.isEmpty()) {
-            for (String shardId : List.copyOf(shardBuffers.keySet())) {
+        } else if (shardBuffers.nonEmpty()) {
+            List<String> shardsToRequest = new ArrayList<>();
+            shardBuffers.forEach((shardId, buf) -> {
                 if (!regionByShard.containsKey(shardId)) {
-                    coordinator.tell(new ShardCoordinator.Internal.GetShardHome(shardId), getSelf());
+                    shardsToRequest.add(shardId);
                 }
+            });
+            for (String shardId : shardsToRequest) {
+                coordinator.tell(new ShardCoordinator.Internal.GetShardHome(shardId), getSelf());
             }
         }
     }
@@ -409,8 +548,14 @@ public final class ShardRegion extends AbstractLoggingActor {
         }
         coordinator = ack.coordinator();
         getContext().watch(coordinator);
-        for (String shardId : List.copyOf(shardBuffers.keySet())) {
-            if (!regionByShard.containsKey(shardId)) {
+        if (shardBuffers.nonEmpty()) {
+            List<String> shardsToRequest = new ArrayList<>();
+            shardBuffers.forEach((shardId, buf) -> {
+                if (!regionByShard.containsKey(shardId)) {
+                    shardsToRequest.add(shardId);
+                }
+            });
+            for (String shardId : shardsToRequest) {
                 coordinator.tell(new ShardCoordinator.Internal.GetShardHome(shardId), getSelf());
             }
         }
@@ -438,41 +583,77 @@ public final class ShardRegion extends AbstractLoggingActor {
             }
         }
         regions.computeIfAbsent(region, k -> {
-            getContext().watch(region);
+            if (!k.equals(getSelf())) {
+                getContext().watch(k);
+            }
             return new HashSet<>();
         }).add(shardId);
-        deliverBufferedMessages(shardId, region);
+        if (region.equals(getSelf())) {
+            getShard(shardId).ifPresent(shard -> deliverBufferedMessages(shardId, shard));
+        } else {
+            deliverBufferedMessages(shardId, region);
+        }
     }
 
     private void receiveHostShard(ShardCoordinator.Internal.HostShard msg) {
         String shardId = msg.shard();
+        if (gracefulShutdownInProgress) {
+            log().debug("{}: Ignoring Host Shard request for [{}] as region is shutting down", typeName, shardId);
+            return;
+        }
         if (!isProxyOnly()) {
-            getOrCreateShard(shardId);
-            assignShardHome(shardId, getSelf());
+            regionByShard.put(shardId, getSelf());
+            regions.computeIfAbsent(getSelf(), k -> new HashSet<>()).add(shardId);
+            getShard(shardId);
         }
         getSender().tell(new ShardCoordinator.Internal.ShardStarted(shardId), getSelf());
     }
 
-    private ActorRef getOrCreateShard(String shardId) {
+    private Optional<ActorRef> getShard(String shardId) {
+        if (startingShards.contains(shardId)) {
+            return Optional.empty();
+        }
         ActorRef existing = shards.get(shardId);
         if (existing != null) {
-            return existing;
+            return Optional.of(existing);
         }
-        String childName = URLEncoder.encode(shardId, StandardCharsets.UTF_8);
-        Props storeProps = rememberEntitiesProvider == null
-                ? null
-                : rememberEntitiesProvider.shardStoreProps(shardId);
-        ActorRef shard = getContext().actorOf(
-                Shard.props(typeName, shardId, entityProps, settings, messageExtractor, handOffStopMessage, storeProps),
-                childName);
-        getContext().watch(shard);
-        shards.put(shardId, shard);
-        shardsByRef.put(shard, shardId);
-        return shard;
+        if (isProxyOnly()) {
+            throw new IllegalStateException("Shard must not be allocated to a proxy only ShardRegion");
+        }
+        if (!shardsByRef.containsValue(shardId)) {
+            log().debug("{}: Starting shard [{}] in region", typeName, shardId);
+            String childName = URLEncoder.encode(shardId, StandardCharsets.UTF_8);
+            ActorRef shard = getContext().watch(getContext().actorOf(
+                    Shard.props(
+                            typeName,
+                            shardId,
+                            entityProps,
+                            settings,
+                            messageExtractor,
+                            handOffStopMessage,
+                            rememberEntitiesProvider,
+                            rememberEntityStarterManager)
+                            .withDispatcher(getContext().props().dispatcher()),
+                    childName));
+            shardsByRef.put(shard, shardId);
+            shards.put(shardId, shard);
+            startingShards.add(shardId);
+        }
+        return Optional.empty();
+    }
+
+    private void initializeShard(String id, ActorRef shard) {
+        log().debug("{}: Shard was initialized [{}]", typeName, id);
+        startingShards.remove(id);
+        deliverBufferedMessages(id, shard);
     }
 
     private void receiveBeginHandOff(ShardCoordinator.Internal.BeginHandOff msg) {
         String shardId = msg.shard();
+        if (preparingForShutdown) {
+            log().debug("{}: Ignoring begin handoff of shard [{}] as preparing to shutdown", typeName, shardId);
+            return;
+        }
         ActorRef currentRegion = regionByShard.remove(shardId);
         if (currentRegion != null) {
             Set<String> set = regions.get(currentRegion);
@@ -485,14 +666,25 @@ public final class ShardRegion extends AbstractLoggingActor {
 
     private void receiveHandOff(ShardCoordinator.Internal.HandOff msg) {
         String shardId = msg.shard();
+        log().debug("{}: HandOff shard [{}]", typeName, shardId);
+        if (shardBuffers.contains(shardId)) {
+            int dropped = shardBuffers.drop(
+                    shardId,
+                    "Avoiding reordering of buffered messages at shard handoff",
+                    getContext().getSystem().deadLetters());
+            if (dropped > 0) {
+                log().warning(
+                        "{}: Dropping [{}] buffered messages to shard [{}] during hand off to avoid re-ordering",
+                        typeName, dropped, shardId);
+            }
+            loggedFullBufferWarning = false;
+        }
         ActorRef shard = shards.get(shardId);
         if (shard != null) {
             handingOff.add(shard);
-            shard.tell(msg, getSelf());
+            shard.forward(msg, getContext());
         } else {
-            if (coordinator != null) {
-                coordinator.tell(new ShardCoordinator.Internal.ShardStopped(shardId), getSelf());
-            }
+            getSender().tell(new ShardCoordinator.Internal.ShardStopped(shardId), getSelf());
         }
     }
 
@@ -506,12 +698,27 @@ public final class ShardRegion extends AbstractLoggingActor {
         String shardId = shardsByRef.remove(ref);
         if (shardId != null) {
             shards.remove(shardId);
+            startingShards.remove(shardId);
             if (handingOff.remove(ref)) {
-                if (coordinator != null) {
-                    coordinator.tell(new ShardCoordinator.Internal.ShardStopped(shardId), getSelf());
+                log().debug("{}: Shard [{}] handoff complete", typeName, shardId);
+                if (!gracefulShutdownInProgress
+                        && getSelf().equals(regionByShard.get(shardId))
+                        && shardBuffers.contains(shardId)) {
+                    getShard(shardId);
+                }
+            } else {
+                log().debug("{}: Shard [{}] terminated while not being handed off", typeName, shardId);
+                if (settings.rememberEntities()) {
+                    getContext().getSystem().scheduler().scheduleOnce(
+                            settings.tuningParameters().shardFailureBackoff(),
+                            getSelf(),
+                            new RestartShard(shardId),
+                            getContext().getDispatcher(),
+                            getSelf());
                 }
             }
-            if (gracefulShutdownInProgress && shards.isEmpty()) {
+            if (gracefulShutdownInProgress && shards.isEmpty() && shardBuffers.isEmpty()) {
+                log().debug("{}: Completed graceful shutdown of region.", typeName);
                 getContext().stop(getSelf());
             }
             return;
@@ -529,14 +736,22 @@ public final class ShardRegion extends AbstractLoggingActor {
     }
 
     private void startGracefulShutdown() {
-        gracefulShutdownInProgress = true;
-        if (shards.isEmpty()) {
+        if (preparingForShutdown) {
+            log().debug(
+                    "{}: Skipping graceful shutdown of region and all its shards as cluster is preparing for shutdown",
+                    typeName);
             getContext().stop(getSelf());
             return;
         }
+        gracefulShutdownInProgress = true;
+        if (shards.isEmpty() && shardBuffers.isEmpty()) {
+            getContext().stop(getSelf());
+            return;
+        }
+        ActorRef replyTo = coordinator != null ? coordinator : getSelf();
         for (ActorRef shard : List.copyOf(shards.values())) {
             handingOff.add(shard);
-            shard.tell(new ShardCoordinator.Internal.HandOff(shardsByRef.get(shard)), getSelf());
+            shard.tell(new ShardCoordinator.Internal.HandOff(shardsByRef.get(shard)), replyTo);
         }
     }
 
@@ -557,11 +772,26 @@ public final class ShardRegion extends AbstractLoggingActor {
         getSender().tell(new ShardRegionStats(stats, Set.of()), getSelf());
     }
 
-    private void rebufferHandOffMessage(HandOffBufferedMessage msg) {
-        bufferMessage(msg.shardId(), msg.message(), msg.sender());
-    }
-
     private void deliverMessage(Object msg) {
+        if (msg instanceof RestartShard rs) {
+            String shardId = rs.shardId();
+            ActorRef region = regionByShard.get(shardId);
+            if (region != null) {
+                if (region.equals(getSelf()) && !isProxyOnly()) {
+                    getShard(shardId);
+                }
+            } else {
+                if (!shardBuffers.contains(shardId)) {
+                    log().debug("{}: Request shard [{}] home. Coordinator [{}]", typeName, shardId, coordinator);
+                    if (coordinator != null) {
+                        coordinator.tell(new ShardCoordinator.Internal.GetShardHome(shardId), getSelf());
+                    }
+                }
+                shardBuffers.append(shardId, msg, getSender());
+            }
+            return;
+        }
+
         String shardId = messageExtractor.shardId(msg);
         if (shardId == null || shardId.isEmpty()) {
             unhandled(msg);
@@ -569,23 +799,29 @@ public final class ShardRegion extends AbstractLoggingActor {
         }
         ActorRef region = regionByShard.get(shardId);
         if (region == null) {
-            bufferMessage(shardId, msg, getSender());
-            if (coordinator != null) {
-                coordinator.tell(new ShardCoordinator.Internal.GetShardHome(shardId), getSelf());
-            } else {
-                register();
+            if (!shardBuffers.contains(shardId)) {
+                log().debug("{}: Request shard [{}] home. Coordinator [{}]", typeName, shardId, coordinator);
+                if (coordinator != null) {
+                    coordinator.tell(new ShardCoordinator.Internal.GetShardHome(shardId), getSelf());
+                } else {
+                    register();
+                }
             }
+            bufferMessage(shardId, msg, getSender());
             return;
         }
         if (region.equals(getSelf()) && !isProxyOnly()) {
-            ActorRef shard = shards.get(shardId);
-            if (shard == null) {
-                shard = getOrCreateShard(shardId);
-            }
-            if (handingOff.contains(shard)) {
-                bufferMessage(shardId, msg, getSender());
+            Optional<ActorRef> maybeShard = getShard(shardId);
+            if (maybeShard.isPresent() && !handingOff.contains(maybeShard.get())) {
+                ActorRef shard = maybeShard.get();
+                if (shardBuffers.contains(shardId)) {
+                    bufferMessage(shardId, msg, getSender());
+                    deliverBufferedMessages(shardId, shard);
+                } else {
+                    shard.tell(msg, getSender());
+                }
             } else {
-                shard.tell(msg, getSender());
+                bufferMessage(shardId, msg, getSender());
             }
         } else {
             region.tell(msg, getSender());
@@ -594,28 +830,35 @@ public final class ShardRegion extends AbstractLoggingActor {
 
     private void bufferMessage(String shardId, Object msg, ActorRef sender) {
         int maxBuffer = settings.tuningParameters().bufferSize();
-        if (totalBufferSize >= maxBuffer) {
-            log().warning("{}: Dropping message for shard [{}] because buffer size [{}] is full",
-                    typeName, shardId, maxBuffer);
+        int totBufSize = shardBuffers.totalSize();
+        if (totBufSize >= maxBuffer) {
+            if (loggedFullBufferWarning) {
+                log().debug("{}: Buffer is full, dropping message for shard [{}]", typeName, shardId);
+            } else {
+                log().warning("{}: Buffer is full, dropping message for shard [{}]", typeName, shardId);
+                loggedFullBufferWarning = true;
+            }
+            getContext().getSystem().deadLetters().tell(
+                    new Dropped(msg, "Buffer for [" + shardId + "] is full", sender, getSelf()), ActorRef.noSender);
             return;
         }
-        shardBuffers.computeIfAbsent(shardId, k -> new ArrayList<>()).add(new BufferedMessage(msg, sender));
-        totalBufferSize++;
+        shardBuffers.append(shardId, msg, sender);
     }
 
-    private void deliverBufferedMessages(String shardId, ActorRef region) {
-        List<BufferedMessage> buffered = shardBuffers.remove(shardId);
-        if (buffered == null || buffered.isEmpty()) {
-            return;
+    private void deliverBufferedMessages(String shardId, ActorRef receiver) {
+        if (shardBuffers.contains(shardId)) {
+            MessageBuffer buf = shardBuffers.getOrEmpty(shardId);
+            log().debug("{}: Deliver [{}] buffered messages for shard [{}]", typeName, buf.size(), shardId);
+            buf.forEach((msg, snd) -> {
+                if (msg instanceof RestartShard && !receiver.equals(getSelf())) {
+                    log().debug("{}: Dropping buffered message {}, these are only processed by a local ShardRegion.",
+                            typeName, msg);
+                } else {
+                    receiver.tell(msg, snd);
+                }
+            });
+            shardBuffers.remove(shardId);
         }
-        totalBufferSize = Math.max(0, totalBufferSize - buffered.size());
-        for (BufferedMessage bm : buffered) {
-            if (region.equals(getSelf()) && !isProxyOnly()) {
-                ActorRef shard = getOrCreateShard(shardId);
-                shard.tell(bm.message(), bm.sender());
-            } else {
-                region.tell(bm.message(), bm.sender());
-            }
-        }
+        loggedFullBufferWarning = false;
     }
 }

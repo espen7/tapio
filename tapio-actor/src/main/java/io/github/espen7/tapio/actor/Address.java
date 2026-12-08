@@ -67,4 +67,13 @@ public record Address(String protocol, String system, String host, Integer port)
         if (port != null) address.append(':').append(port);
         return address.toString();
     }
+
+    /**
+     * 返回不含协议前缀的地址字符串（格式为 {@code system@host:port}）。
+     *
+     * @return 不含协议前缀的地址字符串
+     */
+    public String hostPort() {
+        return toString().substring(protocol.length() + 3);
+    }
 }

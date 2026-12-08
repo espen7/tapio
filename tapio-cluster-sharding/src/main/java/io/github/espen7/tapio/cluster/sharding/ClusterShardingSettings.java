@@ -57,10 +57,36 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
             int leastShardAllocationMaxSimultaneousRebalance,
             Duration waitingForStateTimeout,
             Duration updatingStateTimeout,
+            String entityRecoveryStrategy,
+            Duration entityRecoveryConstantRateStrategyFrequency,
+            int entityRecoveryConstantRateStrategyNumberOfEntities,
             int coordinatorStateWriteMajorityPlus,
             int coordinatorStateReadMajorityPlus,
             int leastShardAllocationAbsoluteLimit,
             double leastShardAllocationRelativeLimit) {
+
+        /**
+         * 校验并规范化调优参数。
+         */
+        public TuningParameters {
+            Objects.requireNonNull(coordinatorFailureBackoff, "coordinatorFailureBackoff");
+            Objects.requireNonNull(retryInterval, "retryInterval");
+            Objects.requireNonNull(handOffTimeout, "handOffTimeout");
+            Objects.requireNonNull(shardStartTimeout, "shardStartTimeout");
+            Objects.requireNonNull(shardFailureBackoff, "shardFailureBackoff");
+            Objects.requireNonNull(entityRestartBackoff, "entityRestartBackoff");
+            Objects.requireNonNull(rebalanceInterval, "rebalanceInterval");
+            Objects.requireNonNull(waitingForStateTimeout, "waitingForStateTimeout");
+            Objects.requireNonNull(updatingStateTimeout, "updatingStateTimeout");
+            Objects.requireNonNull(entityRecoveryStrategy, "entityRecoveryStrategy");
+            Objects.requireNonNull(entityRecoveryConstantRateStrategyFrequency,
+                    "entityRecoveryConstantRateStrategyFrequency");
+            if (!"all".equals(entityRecoveryStrategy) && !"constant".equals(entityRecoveryStrategy)) {
+                throw new IllegalArgumentException(
+                        "Unknown 'entity-recovery-strategy' [" + entityRecoveryStrategy
+                                + "], valid values are 'all' or 'constant'");
+            }
+        }
     }
 
     private final Optional<String> role;
@@ -68,8 +94,11 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
     private final String stateStoreMode;
     private final String rememberEntitiesStore;
     private final Duration passivateIdleEntityAfter;
+    private final Duration shardRegionQueryTimeout;
     private final TuningParameters tuningParameters;
+    private final boolean coordinatorSingletonOverrideRole;
     private final ClusterSingletonManagerSettings coordinatorSingletonSettings;
+    private final Optional<LeaseUsageSettings> leaseSettings;
 
     /**
      * 构造 {@link ClusterShardingSettings}。
@@ -82,14 +111,44 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
             Duration passivateIdleEntityAfter,
             TuningParameters tuningParameters,
             ClusterSingletonManagerSettings coordinatorSingletonSettings) {
+        this(
+                role,
+                rememberEntities,
+                stateStoreMode,
+                rememberEntitiesStore,
+                passivateIdleEntityAfter,
+                Duration.ofSeconds(3),
+                tuningParameters,
+                true,
+                coordinatorSingletonSettings,
+                Optional.empty());
+    }
+
+    /**
+     * 使用完整参数构造 {@link ClusterShardingSettings}。
+     */
+    public ClusterShardingSettings(
+            Optional<String> role,
+            boolean rememberEntities,
+            String stateStoreMode,
+            String rememberEntitiesStore,
+            Duration passivateIdleEntityAfter,
+            Duration shardRegionQueryTimeout,
+            TuningParameters tuningParameters,
+            boolean coordinatorSingletonOverrideRole,
+            ClusterSingletonManagerSettings coordinatorSingletonSettings,
+            Optional<LeaseUsageSettings> leaseSettings) {
         this.role = Objects.requireNonNull(role, "role");
         this.rememberEntities = rememberEntities;
         this.stateStoreMode = normalizeAndValidateStateStoreMode(stateStoreMode);
         this.rememberEntitiesStore = normalizeAndValidateRememberEntitiesStore(rememberEntitiesStore);
         this.passivateIdleEntityAfter = Objects.requireNonNull(passivateIdleEntityAfter, "passivateIdleEntityAfter");
+        this.shardRegionQueryTimeout = Objects.requireNonNull(shardRegionQueryTimeout, "shardRegionQueryTimeout");
         this.tuningParameters = Objects.requireNonNull(tuningParameters, "tuningParameters");
+        this.coordinatorSingletonOverrideRole = coordinatorSingletonOverrideRole;
         this.coordinatorSingletonSettings = Objects.requireNonNull(
                 coordinatorSingletonSettings, "coordinatorSingletonSettings");
+        this.leaseSettings = Objects.requireNonNull(leaseSettings, "leaseSettings");
     }
 
     private static String normalizeAndValidateStateStoreMode(String mode) {
@@ -144,6 +203,8 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
         String stateStoreMode = config.getString("state-store-mode");
         String rememberEntitiesStore = config.getString("remember-entities-store");
         Duration passivateIdleAfter = parsePassivateIdle(config);
+        Duration shardRegionQueryTimeout = config.getDuration("shard-region-query-timeout");
+        boolean coordinatorSingletonOverrideRole = config.getBoolean("coordinator-singleton-role-override");
 
         int writeMajorityPlus = parseMajorityPlus(config, "coordinator-state.write-majority-plus");
         int readMajorityPlus = parseMajorityPlus(config, "coordinator-state.read-majority-plus");
@@ -161,10 +222,18 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
                 config.getInt("least-shard-allocation-strategy.max-simultaneous-rebalance"),
                 config.getDuration("waiting-for-state-timeout"),
                 config.getDuration("updating-state-timeout"),
+                config.getString("entity-recovery-strategy"),
+                config.getDuration("entity-recovery-constant-rate-strategy.frequency"),
+                config.getInt("entity-recovery-constant-rate-strategy.number-of-entities"),
                 writeMajorityPlus,
                 readMajorityPlus,
                 config.getInt("least-shard-allocation-strategy.rebalance-absolute-limit"),
                 config.getDouble("least-shard-allocation-strategy.rebalance-relative-limit"));
+
+        String useLease = config.getString("use-lease");
+        Optional<LeaseUsageSettings> lease = useLease.isEmpty()
+                ? Optional.empty()
+                : Optional.of(new LeaseUsageSettings(useLease, config.getDuration("lease-retry-interval")));
 
         return new ClusterShardingSettings(
                 role,
@@ -172,8 +241,11 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
                 stateStoreMode,
                 rememberEntitiesStore,
                 passivateIdleAfter,
+                shardRegionQueryTimeout,
                 tuning,
-                coordinatorSingletonSettings.withRole(role));
+                coordinatorSingletonOverrideRole,
+                coordinatorSingletonSettings,
+                lease);
     }
 
     private static Duration parsePassivateIdle(Config config) {
@@ -212,82 +284,112 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
         return passivateIdleEntityAfter;
     }
 
+    public Duration shardRegionQueryTimeout() {
+        return shardRegionQueryTimeout;
+    }
+
     public TuningParameters tuningParameters() {
         return tuningParameters;
+    }
+
+    public boolean coordinatorSingletonOverrideRole() {
+        return coordinatorSingletonOverrideRole;
+    }
+
+    @InternalApi
+    public Optional<String> coordinatorSingletonRole() {
+        return coordinatorSingletonOverrideRole ? role : coordinatorSingletonSettings.role();
     }
 
     public ClusterSingletonManagerSettings coordinatorSingletonSettings() {
         return coordinatorSingletonSettings;
     }
 
-    public ClusterShardingSettings withRole(String role) {
-        Optional<String> r = (role == null || role.isEmpty()) ? Optional.empty() : Optional.of(role);
-        return new ClusterShardingSettings(
-                r,
-                rememberEntities,
-                stateStoreMode,
-                rememberEntitiesStore,
-                passivateIdleEntityAfter,
-                tuningParameters,
-                coordinatorSingletonSettings.withRole(r));
-    }
-
-    public ClusterShardingSettings withRememberEntities(boolean rememberEntities) {
-        return new ClusterShardingSettings(
-                role,
-                rememberEntities,
-                stateStoreMode,
-                rememberEntitiesStore,
-                passivateIdleEntityAfter,
-                tuningParameters,
-                coordinatorSingletonSettings);
-    }
-
-    public ClusterShardingSettings withPassivateIdleEntityAfter(Duration duration) {
-        return new ClusterShardingSettings(
-                role,
-                rememberEntities,
-                stateStoreMode,
-                rememberEntitiesStore,
-                duration,
-                tuningParameters,
-                coordinatorSingletonSettings);
-    }
-
-    public ClusterShardingSettings withStateStoreMode(String stateStoreMode) {
-        return new ClusterShardingSettings(
-                role,
-                rememberEntities,
-                stateStoreMode,
-                rememberEntitiesStore,
-                passivateIdleEntityAfter,
-                tuningParameters,
-                coordinatorSingletonSettings);
+    public Optional<LeaseUsageSettings> leaseSettings() {
+        return leaseSettings;
     }
 
     public Optional<LeaseUsageSettings> leaseUsageSettings() {
-        return coordinatorSingletonSettings.leaseUsageSettings();
+        return leaseSettings;
+    }
+
+    public ClusterShardingSettings withRole(String role) {
+        Optional<String> r = (role == null || role.isEmpty()) ? Optional.empty() : Optional.of(role);
+        return copy(r, rememberEntities, stateStoreMode, passivateIdleEntityAfter,
+                shardRegionQueryTimeout, tuningParameters, coordinatorSingletonSettings, leaseSettings);
+    }
+
+    public ClusterShardingSettings withRole(Optional<String> role) {
+        return copy(Objects.requireNonNull(role, "role"), rememberEntities, stateStoreMode, passivateIdleEntityAfter,
+                shardRegionQueryTimeout, tuningParameters, coordinatorSingletonSettings, leaseSettings);
+    }
+
+    public ClusterShardingSettings withRememberEntities(boolean rememberEntities) {
+        return copy(role, rememberEntities, stateStoreMode, passivateIdleEntityAfter,
+                shardRegionQueryTimeout, tuningParameters, coordinatorSingletonSettings, leaseSettings);
+    }
+
+    public ClusterShardingSettings withPassivateIdleEntityAfter(Duration duration) {
+        return copy(role, rememberEntities, stateStoreMode, duration,
+                shardRegionQueryTimeout, tuningParameters, coordinatorSingletonSettings, leaseSettings);
+    }
+
+    public ClusterShardingSettings withShardRegionQueryTimeout(Duration duration) {
+        return copy(role, rememberEntities, stateStoreMode, passivateIdleEntityAfter,
+                duration, tuningParameters, coordinatorSingletonSettings, leaseSettings);
+    }
+
+    public ClusterShardingSettings withStateStoreMode(String stateStoreMode) {
+        return copy(role, rememberEntities, stateStoreMode, passivateIdleEntityAfter,
+                shardRegionQueryTimeout, tuningParameters, coordinatorSingletonSettings, leaseSettings);
+    }
+
+    /**
+     * 配置分片使用的分布式租约参数；若自定义租约名称，需保证不同实体类型使用唯一名称。
+     *
+     * @param leaseSettings 租约使用设置
+     * @return 更新后的 {@link ClusterShardingSettings}
+     */
+    public ClusterShardingSettings withLeaseSettings(LeaseUsageSettings leaseSettings) {
+        return copy(role, rememberEntities, stateStoreMode, passivateIdleEntityAfter,
+                shardRegionQueryTimeout, tuningParameters, coordinatorSingletonSettings,
+                Optional.of(Objects.requireNonNull(leaseSettings, "leaseSettings")));
     }
 
     public ClusterShardingSettings withLeaseUsageSettings(LeaseUsageSettings leaseUsageSettings) {
-        return new ClusterShardingSettings(
-                role,
-                rememberEntities,
-                stateStoreMode,
-                rememberEntitiesStore,
-                passivateIdleEntityAfter,
-                tuningParameters,
-                coordinatorSingletonSettings.withLeaseUsageSettings(leaseUsageSettings));
+        return withLeaseSettings(leaseUsageSettings);
+    }
+
+    public ClusterShardingSettings withCoordinatorSingletonSettings(
+            ClusterSingletonManagerSettings coordinatorSingletonSettings) {
+        return copy(role, rememberEntities, stateStoreMode, passivateIdleEntityAfter,
+                shardRegionQueryTimeout, tuningParameters, coordinatorSingletonSettings, leaseSettings);
     }
 
     public ClusterShardingSettings withTuningParameters(TuningParameters tuningParameters) {
+        return copy(role, rememberEntities, stateStoreMode, passivateIdleEntityAfter,
+                shardRegionQueryTimeout, tuningParameters, coordinatorSingletonSettings, leaseSettings);
+    }
+
+    private ClusterShardingSettings copy(
+            Optional<String> role,
+            boolean rememberEntities,
+            String stateStoreMode,
+            Duration passivateIdleEntityAfter,
+            Duration shardRegionQueryTimeout,
+            TuningParameters tuningParameters,
+            ClusterSingletonManagerSettings coordinatorSingletonSettings,
+            Optional<LeaseUsageSettings> leaseSettings) {
         return new ClusterShardingSettings(
                 role,
                 rememberEntities,
                 stateStoreMode,
                 rememberEntitiesStore,
                 passivateIdleEntityAfter,
+                shardRegionQueryTimeout,
                 tuningParameters,
-                coordinatorSingletonSettings);
+                coordinatorSingletonOverrideRole,
+                coordinatorSingletonSettings,
+                leaseSettings);
     }
 }
