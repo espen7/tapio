@@ -120,6 +120,7 @@ public class NettyTransport implements Transport {
                 .channel(NioServerSocketChannel.class)
                 .option(ChannelOption.SO_BACKLOG, settings.Backlog)
                 .option(ChannelOption.SO_REUSEADDR, settings.TcpReuseAddr)
+                .childOption(ChannelOption.AUTO_READ, false)
                 .childOption(ChannelOption.TCP_NODELAY, settings.TcpNodelay)
                 .childOption(ChannelOption.SO_KEEPALIVE, settings.TcpKeepalive)
                 .childHandler(new ChannelInitializer<SocketChannel>() {
@@ -142,6 +143,7 @@ public class NettyTransport implements Transport {
 
         bootstrap.bind(settings.BindHostname, settings.BindPort).addListener((ChannelFuture f) -> {
             if (!f.isSuccess()) {
+                shutdown();
                 resultFuture.completeExceptionally(
                         new NettyTransportException("Failed to bind Netty server on "
                                 + settings.BindHostname + ":" + settings.BindPort, f.cause()));
@@ -181,6 +183,7 @@ public class NettyTransport implements Transport {
         Bootstrap bootstrap = new Bootstrap()
                 .group(clientGroup)
                 .channel(NioSocketChannel.class)
+                .option(ChannelOption.AUTO_READ, false)
                 .option(ChannelOption.TCP_NODELAY, settings.TcpNodelay)
                 .option(ChannelOption.SO_KEEPALIVE, settings.TcpKeepalive)
                 .option(ChannelOption.SO_REUSEADDR, settings.TcpReuseAddr)
@@ -224,7 +227,7 @@ public class NettyTransport implements Transport {
     }
 
     private void configurePipeline(ChannelPipeline pipeline) {
-        pipeline.addLast("frameDecoder", new LengthFieldBasedFrameDecoder(settings.MaxFrameSize, 0, 4, 0, 4));
+        pipeline.addLast("frameDecoder", new LengthFieldBasedFrameDecoder(settings.MaxFrameSize, 0, 4, 0, 4, true));
         pipeline.addLast("frameEncoder", new LengthFieldPrepender(4));
     }
 
@@ -259,6 +262,7 @@ public class NettyTransport implements Transport {
                 if (err == null && listener != null) {
                     this.registeredListener = listener;
                     drainBuffered(listener);
+                    channel.config().setAutoRead(true);
                 }
             });
         }

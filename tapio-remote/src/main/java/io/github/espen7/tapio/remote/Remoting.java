@@ -98,9 +98,18 @@ public final class Remoting extends RemoteTransport {
         return candidates.iterator().next();
     }
 
+    private volatile boolean started;
+    private volatile boolean shuttingDown;
+
     @Override
     public void start() {
+        if (started) {
+            return;
+        }
         RemoteSettings settings = provider.remoteSettings();
+        if (settings.Transports.isEmpty()) {
+            throw new RemoteTransportException("No transport drivers were loaded.", null);
+        }
         TapioProtocolSettings protoSettings = new TapioProtocolSettings(system.settings().config());
         Set<Address> bound = new HashSet<>();
         for (RemoteSettings.TransportConfig tc : settings.Transports) {
@@ -129,6 +138,7 @@ public final class Remoting extends RemoteTransport {
             }
         }
         this.addresses = Collections.unmodifiableSet(bound);
+        this.started = true;
         eventPublisher.notifyListeners(new RemotingListenEvent(this.addresses));
     }
 
@@ -149,16 +159,28 @@ public final class Remoting extends RemoteTransport {
 
     @Override
     public void send(Object message, ActorRef sender, RemoteActorRef recipient) {
+        if (!started || shuttingDown) {
+            throw new RemoteTransportExceptionNoStackTrace(
+                    "Attempt to send remote message to [" + recipient + "] while Remoting is not running", null);
+        }
         endpointManager.send(message, sender, recipient);
     }
 
     @Override
     public void quarantine(Address address, Optional<Long> uid, String reason) {
+        if (!started || shuttingDown) {
+            throw new RemoteTransportExceptionNoStackTrace(
+                    "Attempt to quarantine [" + address + "] while Remoting is not running", null);
+        }
         endpointManager.quarantine(address, uid, reason);
     }
 
     @Override
     public CompletionStage<Done> shutdown() {
+        if (shuttingDown) {
+            return CompletableFuture.completedFuture(Done.getInstance());
+        }
+        shuttingDown = true;
         endpointManager.shutdown();
         List<CompletableFuture<Boolean>> futures = new ArrayList<>();
         for (TapioProtocolTransport t : transports) {

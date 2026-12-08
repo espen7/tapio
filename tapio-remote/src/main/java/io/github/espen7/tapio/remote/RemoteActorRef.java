@@ -17,6 +17,7 @@ import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorRefProvider;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.InternalActorRef;
+import io.github.espen7.tapio.actor.InvalidMessageException;
 import io.github.espen7.tapio.actor.MinimalActorRef;
 import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.dispatch.sysmsg.SystemMessage;
@@ -94,7 +95,7 @@ public class RemoteActorRef extends MinimalActorRef {
     @Override
     public void tell(Object message, ActorRef sender) {
         if (message == null) {
-            throw new IllegalArgumentException("Message is null");
+            throw new InvalidMessageException("Message is null");
         }
         remote.send(message, sender, this);
     }

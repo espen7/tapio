@@ -257,10 +257,12 @@ public class RemoteWatcher extends AbstractLoggingActor implements RequiresMessa
     }
 
     private void terminated(InternalActorRef watchee, boolean existenceConfirmed, boolean addressTerminated) {
-        Set<InternalActorRef> watchers = watching.get(watchee);
-        if (watchers != null) {
-            for (InternalActorRef watcher : new ArrayList<>(watchers)) {
-                watcher.sendSystemMessage(new DeathWatchNotification(watchee, existenceConfirmed, addressTerminated));
+        if (!addressTerminated) {
+            Set<InternalActorRef> watchers = watching.get(watchee);
+            if (watchers != null) {
+                for (InternalActorRef watcher : new ArrayList<>(watchers)) {
+                    watcher.sendSystemMessage(new DeathWatchNotification(watchee, existenceConfirmed, false));
+                }
             }
         }
         removeWatchee(watchee);
@@ -275,7 +277,6 @@ public class RemoteWatcher extends AbstractLoggingActor implements RequiresMessa
             if (set.isEmpty()) {
                 watcheeByNodes.remove(addr);
                 failureDetector.remove(addr);
-                unreachable.remove(addr);
                 addressUids.remove(addr);
             }
         }
@@ -312,8 +313,7 @@ public class RemoteWatcher extends AbstractLoggingActor implements RequiresMessa
         Set<InternalActorRef> watchees = watcheeByNodes.get(address);
         if (watchees != null) {
             for (InternalActorRef watchee : watchees) {
-                getContext().unwatch(watchee);
-                getContext().watch(watchee);
+                watchee.sendSystemMessage(new io.github.espen7.tapio.dispatch.sysmsg.Watch(watchee, (InternalActorRef) getSelf()));
             }
         }
     }

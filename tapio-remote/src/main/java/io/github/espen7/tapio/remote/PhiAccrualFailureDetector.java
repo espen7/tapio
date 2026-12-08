@@ -125,8 +125,8 @@ public class PhiAccrualFailureDetector implements FailureDetector, FailureDetect
 
     @Override
     public final void heartbeat() {
-        long timestamp = clock.apply();
         while (true) {
+            long timestamp = clock.apply();
             State oldState = state.get();
             HeartbeatHistory newHistory;
             if (oldState.timestamp() == null) {
@@ -155,7 +155,7 @@ public class PhiAccrualFailureDetector implements FailureDetector, FailureDetect
      */
     @InternalApi
     protected HeartbeatHistory recordInterval(long interval, HeartbeatHistory history) {
-        if (acceptableHeartbeatPauseMillis > 0 && interval >= (acceptableHeartbeatPauseMillis / 3 * 2)
+        if (interval >= (acceptableHeartbeatPauseMillis / 3 * 2)
                 && eventStream.isPresent()) {
             eventStream.get().publish(new Warning(
                     toString(),

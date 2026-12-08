@@ -22,6 +22,8 @@ import io.github.espen7.tapio.actor.Props;
 import io.github.espen7.tapio.actor.Scope;
 import io.github.espen7.tapio.remote.DaemonMsgCreate;
 import io.github.espen7.tapio.remote.MessageSerializer;
+import io.github.espen7.tapio.actor.NoScopeGiven;
+import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.remote.WireFormats;
 import io.github.espen7.tapio.serialization.BaseSerializer;
 import io.github.espen7.tapio.serialization.Serialization;
@@ -35,9 +37,10 @@ import java.io.NotSerializableException;
 import java.io.UncheckedIOException;
 
 /**
- * {@link DaemonMsgCreate} 远程创建消息的 Protobuf 序列化器。
+ * INTERNAL API：{@link DaemonMsgCreate} 远程创建消息的 Protobuf 序列化器。
  */
-public class DaemonMsgCreateSerializer implements BaseSerializer {
+@InternalApi
+public final class DaemonMsgCreateSerializer implements BaseSerializer {
     private final ExtendedActorSystem system;
     private final int identifier;
 
@@ -208,7 +211,7 @@ public class DaemonMsgCreateSerializer implements BaseSerializer {
         }
         Scope scope = scopeBytes != null && scopeSerId >= 0
                 ? (Scope) SerializationExtension.INSTANCE.get(system).deserialize(scopeBytes, scopeSerId, scopeManifest)
-                : Deploy.local.scope();
+                : NoScopeGiven.INSTANCE;
         return new Deploy(path, scope, dispatcher, Deploy.NoMailboxGiven);
     }
 }

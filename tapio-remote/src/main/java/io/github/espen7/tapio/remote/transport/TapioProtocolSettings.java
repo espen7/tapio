@@ -47,11 +47,18 @@ public final class TapioProtocolSettings {
         this.TransportFailureDetectorImplementationClass =
                 TransportFailureDetectorConfig.getString("implementation-class");
         this.TransportHeartBeatInterval = TransportFailureDetectorConfig.getDuration("heartbeat-interval");
+        if (this.TransportHeartBeatInterval.isZero() || this.TransportHeartBeatInterval.isNegative()) {
+            throw new IllegalArgumentException(
+                    "tapio.remote.classic.transport-failure-detector.heartbeat-interval must be > 0");
+        }
         List<String> enabled = config.getStringList("tapio.remote.classic.enabled-transports");
         if (enabled.contains("tapio.remote.classic.netty.tcp")) {
             this.HandshakeTimeout = config.getDuration("tapio.remote.classic.netty.tcp.connection-timeout");
         } else {
             this.HandshakeTimeout = config.getDuration("tapio.remote.classic.handshake-timeout");
+        }
+        if (this.HandshakeTimeout.isZero() || this.HandshakeTimeout.isNegative()) {
+            throw new IllegalArgumentException("handshake-timeout must be > 0");
         }
         this.ManagerNamePrefix = config.getString("tapio.remote.classic.manager-name-prefix");
         this.TapioScheme = new RemoteSettings(config).ProtocolName;
