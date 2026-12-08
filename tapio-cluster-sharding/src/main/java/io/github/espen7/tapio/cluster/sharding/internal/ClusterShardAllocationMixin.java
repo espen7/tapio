@@ -42,7 +42,7 @@ public interface ClusterShardAllocationMixin {
     record RegionEntry(ActorRef region, Member member, List<String> shardIds) {
     }
 
-    /** 分片分配适用性排序器：优先非离开状态，其次按已分配分片数升序。 */
+    /** 分片分配适用性排序器：优先非离开状态、较新应用版本，其次按已分配分片数升序。 */
     Comparator<RegionEntry> SHARD_SUITABILITY_ORDERING = (x, y) -> {
         if (x.member().status() != y.member().status()) {
             boolean xIsLeaving = LEAVING_CLUSTER_STATUSES.contains(x.member().status());
@@ -51,6 +51,10 @@ public interface ClusterShardAllocationMixin {
             if (cmp != 0) {
                 return cmp;
             }
+        }
+        int verCmp = y.member().appVersion().compareTo(x.member().appVersion());
+        if (verCmp != 0) {
+            return verCmp;
         }
         int sizeCmp = Integer.compare(x.shardIds().size(), y.shardIds().size());
         if (sizeCmp != 0) {
@@ -73,6 +77,12 @@ public interface ClusterShardAllocationMixin {
             return false;
         }
         ClusterEvent.CurrentClusterState state = clusterState();
+        String expectedVersion = regionEntries.getFirst().member().appVersion();
+        for (RegionEntry entry : regionEntries) {
+            if (!expectedVersion.equals(entry.member().appVersion())) {
+                return false;
+            }
+        }
         for (Member m : state.members()) {
             if (state.unreachable().contains(m)) {
                 return false;

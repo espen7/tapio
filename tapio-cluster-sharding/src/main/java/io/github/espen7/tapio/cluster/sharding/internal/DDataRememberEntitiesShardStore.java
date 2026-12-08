@@ -93,21 +93,8 @@ public final class DDataRememberEntitiesShardStore extends AbstractLoggingActor 
                         replicator.tell(new Replicator.Get<>(entitiesKey, readConsistency, Optional.empty()), getSelf()))
                 .match(RememberEntitiesStore.ShardStore.Update.class, upd -> {
                     ActorRef replyTo = getSender();
-                    replicator.tell(new Replicator.Update<>(
-                            entitiesKey,
-                            ORSet.create(),
-                            writeConsistency,
-                            Optional.of(new UpdateRequest(upd.started(), upd.stopped(), replyTo)),
-                            set -> {
-                                ORSet<String> next = set;
-                                for (String id : upd.started()) {
-                                    next = next.add(selfUniqueAddress, id);
-                                }
-                                for (String id : upd.stopped()) {
-                                    next = next.remove(selfUniqueAddress, id);
-                                }
-                                return next;
-                            }), getSelf());
+                    UpdateRequest req = new UpdateRequest(upd.started(), upd.stopped(), replyTo, 3);
+                    sendUpdate(req);
                 })
                 .match(Replicator.UpdateSuccess.class, us -> {
                     if (us.request().isPresent() && us.request().get() instanceof UpdateRequest req) {
@@ -118,12 +105,35 @@ public final class DDataRememberEntitiesShardStore extends AbstractLoggingActor 
                 })
                 .match(Replicator.UpdateTimeout.class, ut -> {
                     if (ut.request().isPresent() && ut.request().get() instanceof UpdateRequest req) {
-                        req.replyTo().tell(
-                                new RememberEntitiesStore.ShardStore.UpdateDone(req.started(), req.stopped()),
-                                getSelf());
+                        if (req.attemptsLeft() > 1) {
+                            log().debug("Update timeout for shard store, retrying ({} attempts left)", req.attemptsLeft() - 1);
+                            sendUpdate(new UpdateRequest(
+                                    req.started(), req.stopped(), req.replyTo(), req.attemptsLeft() - 1));
+                        } else {
+                            log().warning("Update failed after retries in DDataRememberEntitiesShardStore, stopping");
+                            getContext().stop(getSelf());
+                        }
                     }
                 })
                 .build();
+    }
+
+    private void sendUpdate(UpdateRequest req) {
+        replicator.tell(new Replicator.Update<>(
+                entitiesKey,
+                ORSet.create(),
+                writeConsistency,
+                Optional.of(req),
+                set -> {
+                    ORSet<String> next = set;
+                    for (String id : req.started()) {
+                        next = next.add(selfUniqueAddress, id);
+                    }
+                    for (String id : req.stopped()) {
+                        next = next.remove(selfUniqueAddress, id);
+                    }
+                    return next;
+                }), getSelf());
     }
 
     private void onGotEntities(Set<String> entities) {
@@ -134,6 +144,6 @@ public final class DDataRememberEntitiesShardStore extends AbstractLoggingActor 
         }
     }
 
-    private record UpdateRequest(Set<String> started, Set<String> stopped, ActorRef replyTo) {
+    private record UpdateRequest(Set<String> started, Set<String> stopped, ActorRef replyTo, int attemptsLeft) {
     }
 }

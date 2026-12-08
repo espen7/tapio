@@ -66,6 +66,11 @@ public final class Replicator extends AbstractLoggingActor
 
     /** 至少写入 {@code n} 个节点。 */
     public record WriteTo(int n, Duration timeout) implements WriteConsistency {
+        public WriteTo {
+            if (n < 2) {
+                throw new IllegalArgumentException("WriteTo requires n >= 2, use WriteLocal for n == 1");
+            }
+        }
     }
 
     /** 至少写入多数派节点。 */
@@ -99,6 +104,11 @@ public final class Replicator extends AbstractLoggingActor
 
     /** 从至少 {@code n} 个节点读取并合并。 */
     public record ReadFrom(int n, Duration timeout) implements ReadConsistency {
+        public ReadFrom {
+            if (n < 2) {
+                throw new IllegalArgumentException("ReadFrom requires n >= 2, use ReadLocal for n == 1");
+            }
+        }
     }
 
     /** 从多数派节点读取并合并。 */
@@ -198,6 +208,9 @@ public final class Replicator extends AbstractLoggingActor
             implements GetResponse<A> {
         @SuppressWarnings("unchecked")
         public A get(Key<A> k) {
+            if (!this.key.equals(k)) {
+                throw new IllegalArgumentException("wrong key used, must use contained key");
+            }
             return dataValue;
         }
     }
@@ -223,6 +236,9 @@ public final class Replicator extends AbstractLoggingActor
     /** 键数据变更通知。 */
     public record Changed<A extends ReplicatedData>(Key<A> key, A dataValue) {
         public A get(Key<A> k) {
+            if (!this.key.equals(k)) {
+                throw new IllegalArgumentException("wrong key used, must use contained key");
+            }
             return dataValue;
         }
     }
@@ -304,6 +320,7 @@ public final class Replicator extends AbstractLoggingActor
         final Optional<Object> request;
         final ActorRef replyTo;
         final int requiredAcks;
+        final Set<Address> ackedNodes = new HashSet<>();
         int acks = 1;
         final Cancellable timeoutTask;
 
@@ -326,6 +343,7 @@ public final class Replicator extends AbstractLoggingActor
         final Optional<Object> request;
         final ActorRef replyTo;
         final int requiredResponses;
+        final Set<Address> respondedNodes = new HashSet<>();
         int responses = 1;
         ReplicatedData merged;
         final Cancellable timeoutTask;
@@ -396,14 +414,19 @@ public final class Replicator extends AbstractLoggingActor
     public Receive createReceive() {
         return receiveBuilder()
                 .match(ClusterEvent.MemberUp.class, e -> trackMember(e.member()))
-                .match(ClusterEvent.MemberRemoved.class, e -> nodes.remove(e.member().address()))
-                .match(ClusterEvent.MemberDowned.class, e -> nodes.remove(e.member().address()))
+                .match(ClusterEvent.MemberRemoved.class, e -> {
+                    if (e.member().uniqueAddress().equals(selfUniqueAddress)) {
+                        getContext().stop(getSelf());
+                    } else {
+                        nodes.remove(e.member().address());
+                    }
+                })
                 .match(Update.class, u -> handleUpdate((Update<ReplicatedData>) u))
                 .match(Get.class, g -> handleGet((Get<ReplicatedData>) g))
                 .match(Subscribe.class, s -> handleSubscribe((Subscribe<ReplicatedData>) s))
                 .match(Unsubscribe.class, u -> handleUnsubscribe(u))
                 .match(Delete.class, d -> handleDelete((Delete<ReplicatedData>) d))
-                .match(GetReplicaCount.class, ignored -> getSender().tell(new ReplicaCount(nodes.size()), getSelf()))
+                .match(GetReplicaCount.class, ignored -> getSender().tell(new ReplicaCount(nodes.size() + 1), getSelf()))
                 .match(Write.class, this::handleRemoteWrite)
                 .match(WriteAck.class, this::handleWriteAck)
                 .match(Read.class, this::handleRemoteRead)
@@ -439,13 +462,18 @@ public final class Replicator extends AbstractLoggingActor
             getSender().tell(new ModifyFailure<>(u.key(), t.getMessage(), t, u.request()), getSelf());
             return;
         }
+        ReplicatedData merged = current.isPresent() ? current.get().mergeData(updated) : updated;
         keys.put(keyId, u.key());
-        DataEnvelope env = new DataEnvelope(updated);
+        DataEnvelope env = new DataEnvelope(merged);
         dataEntries.put(keyId, env);
-        notifySubscribers(keyId, updated);
+        notifySubscribers(keyId, merged);
 
         int required = requiredNodesForWrite(u.consistency());
-        if (required <= 1 || nodes.isEmpty()) {
+        if (required > nodes.size() + 1) {
+            getSender().tell(new UpdateTimeout<>(u.key(), u.request()), getSelf());
+            return;
+        }
+        if (required <= 1) {
             getSender().tell(new UpdateSuccess<>(u.key(), u.request()), getSelf());
             return;
         }
@@ -464,7 +492,11 @@ public final class Replicator extends AbstractLoggingActor
         String keyId = g.key().id();
         ReplicatedData local = Optional.ofNullable(dataEntries.get(keyId)).map(DataEnvelope::data).orElse(null);
         int required = requiredNodesForRead(g.consistency());
-        if (required <= 1 || nodes.isEmpty()) {
+        if (required > nodes.size() + 1) {
+            getSender().tell(new GetFailure<>(g.key(), g.request()), getSelf());
+            return;
+        }
+        if (required <= 1) {
             if (local != null) {
                 getSender().tell(new GetSuccess<>(g.key(), g.request(), local), getSelf());
             } else {
@@ -517,7 +549,7 @@ public final class Replicator extends AbstractLoggingActor
 
     private void handleWriteAck(WriteAck ack) {
         PendingWrite pw = pendingWrites.get(ack.correlationId());
-        if (pw != null) {
+        if (pw != null && pw.ackedNodes.add(getSender().path().address())) {
             pw.acks++;
             if (pw.acks >= pw.requiredAcks) {
                 pendingWrites.remove(ack.correlationId());
@@ -541,7 +573,7 @@ public final class Replicator extends AbstractLoggingActor
 
     private void handleReadResult(ReadResult res) {
         PendingRead pr = pendingReads.get(res.correlationId());
-        if (pr != null) {
+        if (pr != null && pr.respondedNodes.add(getSender().path().address())) {
             pr.responses++;
             if (res.envelope().isPresent()) {
                 ReplicatedData incoming = res.envelope().get().data();

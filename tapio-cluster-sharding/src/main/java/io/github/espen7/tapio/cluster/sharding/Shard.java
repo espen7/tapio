@@ -60,6 +60,9 @@ public final class Shard extends AbstractLoggingActor {
         INSTANCE
     }
 
+    private record RestartTerminatedEntity(String entityId) {
+    }
+
     private record BufferedMessage(Object message, ActorRef sender) {
     }
 
@@ -154,8 +157,17 @@ public final class Shard extends AbstractLoggingActor {
                 .match(RememberEntitiesStore.ShardStore.RememberedEntities.class, this::receiveRememberedEntities)
                 .match(RememberEntitiesStore.ShardStore.UpdateDone.class, msg -> { })
                 .match(PassivateIdleTick.class, msg -> checkIdleEntities())
+                .match(RestartTerminatedEntity.class, rte -> {
+                    if (!handingOff && !refById.containsKey(rte.entityId())) {
+                        getOrCreateEntity(rte.entityId());
+                    }
+                })
                 .match(ShardRegion.StartEntity.class, se -> {
+                    boolean created = !refById.containsKey(se.entityId());
                     getOrCreateEntity(se.entityId());
+                    if (created) {
+                        touchEntity(se.entityId());
+                    }
                     getSender().tell(new ShardRegion.StartEntityAck(se.entityId(), shardId), getSelf());
                 })
                 .matchAny(this::deliverMessage)
@@ -204,7 +216,6 @@ public final class Shard extends AbstractLoggingActor {
         getContext().watch(created);
         refById.put(entityId, created);
         idByRef.put(created, entityId);
-        touchEntity(entityId);
         if (rememberEntitiesStore != null) {
             rememberEntitiesStore.tell(
                     new RememberEntitiesStore.ShardStore.Update(Set.of(entityId), Set.of()), getSelf());
@@ -277,6 +288,13 @@ public final class Shard extends AbstractLoggingActor {
                 touchEntity(entityId);
                 entity.tell(bm.message(), bm.sender());
             }
+        } else if (!handingOff && !wasPassivating && rememberEntitiesStore != null) {
+            getContext().getSystem().scheduler().scheduleOnce(
+                    settings.tuningParameters().entityRestartBackoff(),
+                    getSelf(),
+                    new RestartTerminatedEntity(entityId),
+                    getContext().getDispatcher(),
+                    getSelf());
         }
         if (handingOff && idByRef.isEmpty()) {
             getContext().stop(getSelf());

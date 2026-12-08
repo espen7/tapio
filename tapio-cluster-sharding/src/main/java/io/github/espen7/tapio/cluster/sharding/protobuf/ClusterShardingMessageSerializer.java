@@ -17,6 +17,7 @@ import com.google.protobuf.CodedOutputStream;
 import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.ExtendedActorSystem;
+import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.cluster.sharding.Shard;
 import io.github.espen7.tapio.cluster.sharding.ShardCoordinator;
 import io.github.espen7.tapio.cluster.sharding.ShardRegion;
@@ -40,6 +41,7 @@ import java.util.Set;
 /**
  * 集群分片协议与协调器状态序列化器。
  */
+@InternalApi
 public class ClusterShardingMessageSerializer extends SerializerWithStringManifest implements BaseSerializer {
 
     private static final String COORDINATOR_STATE_MANIFEST = "AA";
@@ -66,6 +68,7 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
     private static final String SHARD_LOCATIONS_MANIFEST = "AV";
     private static final String GET_CLUSTER_SHARDING_STATS_MANIFEST = "AW";
     private static final String CLUSTER_SHARDING_STATS_MANIFEST = "AX";
+    private static final String GET_SHARD_REGION_STATE_MANIFEST = "AY";
 
     private static final byte[] EMPTY_BYTES = new byte[0];
 
@@ -114,6 +117,7 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
             case ShardLocations ignored -> SHARD_LOCATIONS_MANIFEST;
             case ShardRegion.GetClusterShardingStats ignored -> GET_CLUSTER_SHARDING_STATS_MANIFEST;
             case ShardRegion.ClusterShardingStats ignored -> CLUSTER_SHARDING_STATS_MANIFEST;
+            case ShardRegion.GetShardRegionState ignored -> GET_SHARD_REGION_STATE_MANIFEST;
             default -> throw new IllegalArgumentException("Unsupported sharding message: " + o.getClass().getName());
         };
     }
@@ -146,6 +150,7 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
                 case ShardLocations sl -> encodeShardLocations(sl);
                 case ShardRegion.GetClusterShardingStats g -> encodeGetClusterShardingStats(g);
                 case ShardRegion.ClusterShardingStats c -> encodeClusterShardingStats(c);
+                case ShardRegion.GetShardRegionState ignored -> EMPTY_BYTES;
                 default -> throw new IllegalArgumentException(
                         "Unsupported sharding message: " + o.getClass().getName());
             };
@@ -184,6 +189,7 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
                 case SHARD_LOCATIONS_MANIFEST -> decodeShardLocations(in);
                 case GET_CLUSTER_SHARDING_STATS_MANIFEST -> decodeGetClusterShardingStats(in);
                 case CLUSTER_SHARDING_STATS_MANIFEST -> decodeClusterShardingStats(in);
+                case GET_SHARD_REGION_STATE_MANIFEST -> ShardRegion.GetShardRegionState.INSTANCE;
                 default -> throw new NotSerializableException("Unknown sharding manifest: " + manifest);
             };
         } catch (IOException e) {

@@ -170,7 +170,7 @@ public final class SplitBrainResolver extends AbstractLoggingActor {
         if (unreachable.isEmpty()) {
             return;
         }
-        if (leader != null && !leader.equals(cluster.selfAddress())) {
+        if (leader == null || !leader.equals(cluster.selfAddress())) {
             return;
         }
         strategy.setSeenBy(cluster.state().seenBy());
@@ -196,9 +196,23 @@ public final class SplitBrainResolver extends AbstractLoggingActor {
             return;
         }
         List<Member> toDown = strategy.decideAndSelect(members, unreachable);
+        downMembersSelfLast(toDown);
+    }
+
+    private void downMembersSelfLast(List<Member> toDown) {
+        boolean downSelf = false;
+        Address selfAddr = cluster.selfAddress();
         for (Member m : toDown) {
-            log().warning("SBR [{}] downing [{}]", strategy.getClass().getSimpleName(), m.address());
-            cluster.down(m.address());
+            if (m.address().equals(selfAddr)) {
+                downSelf = true;
+            } else {
+                log().warning("SBR [{}] downing [{}]", strategy.getClass().getSimpleName(), m.address());
+                cluster.down(m.address());
+            }
+        }
+        if (downSelf) {
+            log().warning("SBR [{}] downing self [{}]", strategy.getClass().getSimpleName(), selfAddr);
+            cluster.down(selfAddr);
         }
     }
 
@@ -226,20 +240,12 @@ public final class SplitBrainResolver extends AbstractLoggingActor {
             return;
         }
         if (result.holdingLease()) {
-            for (Member m : List.copyOf(unreachable)) {
-                log().warning("SBR [LeaseMajority] acquired lease, downing unreachable [{}]", m.address());
-                cluster.down(m.address());
-            }
+            downMembersSelfLast(List.copyOf(unreachable));
             if (lease != null) {
                 lease.release();
             }
         } else {
-            for (Member m : List.copyOf(members)) {
-                if (!unreachable.contains(m)) {
-                    log().warning("SBR [LeaseMajority] did not acquire lease, downing reachable [{}]", m.address());
-                    cluster.down(m.address());
-                }
-            }
+            downMembersSelfLast(members.stream().filter(m -> !unreachable.contains(m)).toList());
         }
     }
 }

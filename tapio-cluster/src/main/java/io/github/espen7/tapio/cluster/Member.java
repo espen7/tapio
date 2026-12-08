@@ -48,10 +48,8 @@ public final class Member implements Comparable<Member>, Serializable {
      */
     @InternalApi
     public static final Comparator<Member> LEADER_STATUS_ORDERING = (a, b) -> {
-        if (a.status == b.status) {
-            return ORDERING.compare(a, b);
-        }
-        return Integer.compare(statusRankForLeader(a.status), statusRankForLeader(b.status));
+        int rankCmp = Integer.compare(statusRankForLeader(a.status), statusRankForLeader(b.status));
+        return rankCmp != 0 ? rankCmp : ORDERING.compare(a, b);
     };
 
     private static int statusRankForLeader(MemberStatus status) {

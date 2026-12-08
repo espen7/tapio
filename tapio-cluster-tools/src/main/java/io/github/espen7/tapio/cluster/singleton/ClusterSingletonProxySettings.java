@@ -14,6 +14,7 @@ package io.github.espen7.tapio.cluster.singleton;
 
 import com.typesafe.config.Config;
 import io.github.espen7.tapio.actor.ActorSystem;
+import io.github.espen7.tapio.actor.NoSerializationVerificationNeeded;
 
 import java.time.Duration;
 import java.util.Optional;
@@ -21,7 +22,7 @@ import java.util.Optional;
 /**
  * {@link ClusterSingletonProxy} 配置参数。
  */
-public final class ClusterSingletonProxySettings {
+public final class ClusterSingletonProxySettings implements NoSerializationVerificationNeeded {
     private final String singletonName;
     private final Optional<String> role;
     private final Duration singletonIdentificationInterval;
@@ -32,6 +33,9 @@ public final class ClusterSingletonProxySettings {
             Optional<String> role,
             Duration singletonIdentificationInterval,
             int bufferSize) {
+        if (bufferSize < 0 || bufferSize > 10000) {
+            throw new IllegalArgumentException("bufferSize must be between 0 and 10000");
+        }
         this.singletonName = singletonName;
         this.role = role;
         this.singletonIdentificationInterval = singletonIdentificationInterval;

@@ -41,8 +41,10 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
         implements RequiresMessageQueue<UnboundedMessageQueueSemantics> {
 
     private static final Comparator<Member> AGE_ORDERING = (a, b) -> {
-        if (a.equals(b)) return 0;
-        return a.isOlderThan(b) ? -1 : 1;
+        if (a.uniqueAddress().equals(b.uniqueAddress())) return 0;
+        if (a.isOlderThan(b)) return -1;
+        if (b.isOlderThan(a)) return 1;
+        return a.uniqueAddress().compareTo(b.uniqueAddress());
     };
 
     private enum IdentifyTick {
@@ -100,9 +102,14 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
         return receiveBuilder()
                 .match(ClusterEvent.MemberUp.class, e -> track(e.member()))
                 .match(ClusterEvent.MemberExited.class, e -> untrack(e.member()))
-                .match(ClusterEvent.MemberDowned.class, e -> untrack(e.member()))
-                .match(ClusterEvent.MemberRemoved.class, e -> untrack(e.member()))
-                .match(IdentifyTick.class, ignored -> identify())
+                .match(ClusterEvent.MemberRemoved.class, e -> {
+                    if (e.member().uniqueAddress().equals(cluster.selfUniqueAddress())) {
+                        getContext().stop(getSelf());
+                    } else {
+                        untrack(e.member());
+                    }
+                })
+                .match(IdentifyTick.class, ignored -> sendIdentify())
                 .match(ActorIdentity.class, id -> {
                     if (id.getActorRef().isPresent() && id.correlationId() instanceof Long cid && cid == identifyId) {
                         singleton = id.getActorRef().get();
@@ -141,7 +148,7 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
             return;
         }
         Member prevOldest = membersByAge.isEmpty() ? null : membersByAge.first();
-        membersByAge.remove(m);
+        membersByAge.removeIf(existing -> existing.uniqueAddress().equals(m.uniqueAddress()));
         membersByAge.add(m);
         Member newOldest = membersByAge.first();
         if (!newOldest.equals(prevOldest)) {
@@ -155,7 +162,7 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
             return;
         }
         Member prevOldest = membersByAge.isEmpty() ? null : membersByAge.first();
-        membersByAge.remove(m);
+        membersByAge.removeIf(existing -> existing.uniqueAddress().equals(m.uniqueAddress()));
         if (m.status() == MemberStatus.Up) {
             membersByAge.add(m);
         }
@@ -170,14 +177,8 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
     }
 
     private void identify() {
-        if (membersByAge.isEmpty()) {
-            return;
-        }
-        Address oldestAddr = membersByAge.first().address();
-        String path = oldestAddr + singletonManagerPath + "/" + settings.singletonName();
-        long cid = ++identifyId;
-        ActorSelection sel = getContext().actorSelection(path);
-        sel.tell(new Identify(cid), getSelf());
+        identifyId++;
+        sendIdentify();
         if (identifyTimer == null) {
             identifyTimer = getContext().system().scheduler().scheduleWithFixedDelay(
                     settings.singletonIdentificationInterval(),
@@ -187,6 +188,16 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
                     getContext().dispatcher(),
                     getSelf());
         }
+    }
+
+    private void sendIdentify() {
+        if (membersByAge.isEmpty()) {
+            return;
+        }
+        Address oldestAddr = membersByAge.first().address();
+        String path = oldestAddr + singletonManagerPath + "/" + settings.singletonName();
+        ActorSelection sel = getContext().actorSelection(path);
+        sel.tell(new Identify(identifyId), getSelf());
     }
 
     private void cancelIdentify() {

@@ -111,11 +111,12 @@ public final class DDataShardCoordinator extends ShardCoordinator {
 
     @Override
     protected void persistState() {
+        final State snapshot = this.state;
         replicator.tell(new Replicator.Update<>(
                 stateKey,
-                LWWRegister.create(selfUniqueAddress, state),
+                LWWRegister.create(selfUniqueAddress, snapshot),
                 writeConsistency,
                 Optional.empty(),
-                reg -> reg.withValue(selfUniqueAddress, state)), getSelf());
+                reg -> reg.withValue(selfUniqueAddress, snapshot)), getSelf());
     }
 }

@@ -39,6 +39,9 @@ public final class KeepMajority extends DowningStrategy {
         if (reachableEligible.size() < unreachableEligible.size()) {
             return Decision.DOWN_REACHABLE;
         }
-        return Decision.DOWN_ALL;
+        Member lowest = eligible.stream().min(Member.ORDERING).orElse(null);
+        return lowest != null && reachableEligible.contains(lowest)
+                ? Decision.DOWN_UNREACHABLE
+                : Decision.DOWN_REACHABLE;
     }
 }

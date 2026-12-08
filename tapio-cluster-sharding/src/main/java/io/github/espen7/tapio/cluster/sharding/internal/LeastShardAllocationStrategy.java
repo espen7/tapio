@@ -66,34 +66,78 @@ public class LeastShardAllocationStrategy extends AbstractLeastShardAllocationSt
             return EMPTY_REBALANCE_RESULT;
         }
         List<RegionEntry> regionEntries = regionEntriesFor(currentShardAllocations);
-        if (regionEntries.size() <= 1 || !isAGoodTimeToRebalance(regionEntries)) {
+        if (!isAGoodTimeToRebalance(regionEntries)) {
             return EMPTY_REBALANCE_RESULT;
         }
-        List<RegionEntry> sorted = new ArrayList<>(regionEntries);
-        sorted.sort(SHARD_SUITABILITY_ORDERING);
-        int minShards = sorted.getFirst().shardIds().size();
-        int maxShards = sorted.getLast().shardIds().size();
+        List<RegionEntry> sortedEntries = new ArrayList<>(regionEntries);
+        sortedEntries.sort(SHARD_SUITABILITY_ORDERING);
 
-        int totalShards = sorted.stream().mapToInt(e -> e.shardIds().size()).sum();
-        int limit;
+        int numberOfShards = 0;
+        int activeRegions = 0;
+        for (RegionEntry entry : sortedEntries) {
+            numberOfShards += entry.shardIds().size();
+            if (!LEAVING_CLUSTER_STATUSES.contains(entry.member().status())) {
+                activeRegions++;
+            }
+        }
+        if (activeRegions == 0 || numberOfShards == 0) {
+            return EMPTY_REBALANCE_RESULT;
+        }
+
+        int maxLimit = limit(numberOfShards);
+        int optimalPerRegion = numberOfShards / activeRegions + (numberOfShards % activeRegions == 0 ? 0 : 1);
+
+        Set<String> result1 = rebalancePhase1(maxLimit, optimalPerRegion, sortedEntries);
+        if (!result1.isEmpty()) {
+            return CompletableFuture.completedFuture(result1);
+        }
+        return CompletableFuture.completedFuture(rebalancePhase2(maxLimit, optimalPerRegion, sortedEntries));
+    }
+
+    private int limit(int numberOfShards) {
         if (absoluteLimit > 0) {
-            int rel = Math.max(1, (int) Math.round(totalShards * relativeLimit));
-            limit = Math.min(absoluteLimit, rel);
-        } else {
-            limit = maxSimultaneousRebalance;
+            return Math.max(1, Math.min((int) (relativeLimit * numberOfShards), absoluteLimit));
+        }
+        return maxSimultaneousRebalance;
+    }
+
+    private Set<String> rebalancePhase1(int maxLimit, int optimalPerRegion, List<RegionEntry> sortedEntries) {
+        List<String> selected = new ArrayList<>();
+        for (RegionEntry entry : sortedEntries) {
+            List<String> shardIds = entry.shardIds();
+            if (LEAVING_CLUSTER_STATUSES.contains(entry.member().status())) {
+                selected.addAll(shardIds);
+            } else if (shardIds.size() > optimalPerRegion) {
+                selected.addAll(shardIds.subList(0, shardIds.size() - optimalPerRegion));
+            }
+        }
+        return selected.isEmpty()
+                ? Set.of()
+                : Set.copyOf(selected.subList(0, Math.min(maxLimit, selected.size())));
+    }
+
+    private Set<String> rebalancePhase2(int maxLimit, int optimalPerRegion, List<RegionEntry> sortedEntries) {
+        int countBelowOptimal = 0;
+        for (RegionEntry entry : sortedEntries) {
+            if (!LEAVING_CLUSTER_STATUSES.contains(entry.member().status())) {
+                countBelowOptimal += Math.max(0, (optimalPerRegion - 1) - entry.shardIds().size());
+            }
         }
         int threshold = absoluteLimit > 0 ? 1 : rebalanceThreshold;
-        if (maxShards - minShards <= threshold) {
-            return EMPTY_REBALANCE_RESULT;
+        if (countBelowOptimal == 0 || (threshold > 1 && countBelowOptimal < threshold)) {
+            return Set.of();
         }
-
-        int diff = maxShards - minShards;
-        int numberOfShards = Math.min(Math.max(1, diff / 2), limit);
-        List<String> candidateShards = sorted.getLast().shardIds();
-        Set<String> selected = new HashSet<>();
-        for (int i = 0; i < Math.min(numberOfShards, candidateShards.size()); i++) {
-            selected.add(candidateShards.get(i));
+        List<String> selected = new ArrayList<>();
+        for (RegionEntry entry : sortedEntries) {
+            if (!LEAVING_CLUSTER_STATUSES.contains(entry.member().status())
+                    && entry.shardIds().size() >= optimalPerRegion
+                    && !entry.shardIds().isEmpty()) {
+                selected.add(entry.shardIds().getFirst());
+            }
         }
-        return CompletableFuture.completedFuture(selected);
+        int cap = Math.min(countBelowOptimal, maxLimit);
+        return selected.isEmpty()
+                ? Set.of()
+                : Set.copyOf(selected.subList(0, Math.min(cap, selected.size())));
     }
 }

@@ -86,20 +86,10 @@ public final class ORSet<A> implements ReplicatedData, Serializable {
         UniqueAddress ua = node.uniqueAddress();
         VersionVector nextVVector = vvector.increment(ua);
         long nextDot = nextVVector.versionAt(ua);
-        VersionVector dot = VersionVector.EMPTY.increment(ua);
-        VersionVector existing = elementsMap.get(element);
-        VersionVector elemDot = existing == null
-                ? new VersionVector(new java.util.TreeMap<>(Map.of(ua, nextDot)))
-                : mergeSingleDot(existing, ua, nextDot);
+        VersionVector elemDot = new VersionVector(new java.util.TreeMap<>(Map.of(ua, nextDot)));
         Map<A, VersionVector> nextMap = new HashMap<>(elementsMap);
         nextMap.put(element, elemDot);
         return new ORSet<>(nextMap, nextVVector);
-    }
-
-    private static VersionVector mergeSingleDot(VersionVector existing, UniqueAddress ua, long dot) {
-        java.util.TreeMap<UniqueAddress, Long> map = new java.util.TreeMap<>(existing.versions());
-        map.put(ua, dot);
-        return new VersionVector(map);
     }
 
     /** 移除元素并返回新的 {@link ORSet}。 */
@@ -129,7 +119,7 @@ public final class ORSet<A> implements ReplicatedData, Serializable {
                 for (Map.Entry<UniqueAddress, Long> e : d1.versions().entrySet()) {
                     UniqueAddress n = e.getKey();
                     long v = e.getValue();
-                    if ((d2 != null && d2.versionAt(n) >= v) || other.vvector.versionAt(n) < v) {
+                    if ((d2 != null && d2.versionAt(n) == v) || other.vvector.versionAt(n) < v) {
                         surviving.merge(n, v, Math::max);
                     }
                 }
@@ -138,7 +128,7 @@ public final class ORSet<A> implements ReplicatedData, Serializable {
                 for (Map.Entry<UniqueAddress, Long> e : d2.versions().entrySet()) {
                     UniqueAddress n = e.getKey();
                     long v = e.getValue();
-                    if ((d1 != null && d1.versionAt(n) >= v) || this.vvector.versionAt(n) < v) {
+                    if ((d1 != null && d1.versionAt(n) == v) || this.vvector.versionAt(n) < v) {
                         surviving.merge(n, v, Math::max);
                     }
                 }

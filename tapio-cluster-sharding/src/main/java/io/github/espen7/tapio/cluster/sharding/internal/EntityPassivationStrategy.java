@@ -32,6 +32,9 @@ public abstract class EntityPassivationStrategy {
      * 根据配置构建 {@link EntityPassivationStrategy} 实例。
      */
     public static EntityPassivationStrategy create(ClusterShardingSettings settings) {
+        if (settings.rememberEntities()) {
+            return Disabled.INSTANCE;
+        }
         Duration idleAfter = settings.passivateIdleEntityAfter();
         if (idleAfter == null || idleAfter.isZero() || idleAfter.isNegative()) {
             return Disabled.INSTANCE;
@@ -131,9 +134,12 @@ public abstract class EntityPassivationStrategy {
             long now = System.nanoTime();
             long threshold = idleAfter.toNanos();
             List<String> expired = new ArrayList<>();
-            for (Map.Entry<String, Long> e : lastActivityNanos.entrySet()) {
+            var it = lastActivityNanos.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Long> e = it.next();
                 if (now - e.getValue() >= threshold) {
                     expired.add(e.getKey());
+                    it.remove();
                 }
             }
             return expired;
@@ -171,6 +177,15 @@ public abstract class EntityPassivationStrategy {
             super.entityTerminated(entityId);
             lru.remove(entityId);
         }
+
+        @Override
+        public List<String> checkIdle() {
+            List<String> expired = super.checkIdle();
+            for (String id : expired) {
+                lru.remove(id);
+            }
+            return expired;
+        }
     }
 
     /** 最近最多使用（MRU）容量淘汰策略。 */
@@ -203,6 +218,13 @@ public abstract class EntityPassivationStrategy {
         public void entityTerminated(String entityId) {
             super.entityTerminated(entityId);
             order.remove(entityId);
+        }
+
+        @Override
+        public List<String> checkIdle() {
+            List<String> expired = super.checkIdle();
+            order.removeAll(expired);
+            return expired;
         }
     }
 
@@ -246,6 +268,15 @@ public abstract class EntityPassivationStrategy {
         public void entityTerminated(String entityId) {
             super.entityTerminated(entityId);
             freq.remove(entityId);
+        }
+
+        @Override
+        public List<String> checkIdle() {
+            List<String> expired = super.checkIdle();
+            for (String id : expired) {
+                freq.remove(id);
+            }
+            return expired;
         }
     }
 }

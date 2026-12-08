@@ -45,8 +45,15 @@ public final class KeepOldest extends DowningStrategy {
                         .thenComparing((a, b) -> Member.ADDRESS_ORDERING.compare(a.address(), b.address())))
                 .orElse(null);
         boolean oldestReachable = oldest != null && reachableEligible.contains(oldest);
-        if (downIfAlone && eligible.size() > 1 && reachableEligible.size() == 1 && oldestReachable) {
-            return Decision.DOWN_REACHABLE;
+        int thisSide = reachableEligible.size();
+        int otherSide = unreachableEligible.size();
+        if (downIfAlone) {
+            if (oldestReachable && thisSide == 1 && otherSide >= 2) {
+                return Decision.DOWN_REACHABLE;
+            }
+            if (!oldestReachable && otherSide == 1 && thisSide >= 2) {
+                return Decision.DOWN_UNREACHABLE;
+            }
         }
         return oldestReachable ? Decision.DOWN_UNREACHABLE : Decision.DOWN_REACHABLE;
     }

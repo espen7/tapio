@@ -31,7 +31,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.NotSerializableException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
@@ -304,6 +307,9 @@ public class ReplicatorMessageSerializer extends SerializerWithStringManifest im
                 default -> in.skipField(tag);
             }
         }
+        if (node == null) {
+            throw new NotSerializableException("Missing node in LWWRegister");
+        }
         return new LWWRegister<>(node, value, timestamp);
     }
 
@@ -311,7 +317,9 @@ public class ReplicatorMessageSerializer extends SerializerWithStringManifest im
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
         writeVersionVector(out, 1, set.vvector());
-        for (Map.Entry<?, VersionVector> entry : set.elementsMap().entrySet()) {
+        List<Map.Entry<?, VersionVector>> sortedEntries = new ArrayList<>(set.elementsMap().entrySet());
+        sortedEntries.sort(Comparator.comparing(e -> String.valueOf(e.getKey())));
+        for (Map.Entry<?, VersionVector> entry : sortedEntries) {
             ByteArrayOutputStream entryBaos = new ByteArrayOutputStream();
             CodedOutputStream entryOut = CodedOutputStream.newInstance(entryBaos);
             writePayload(entryOut, 1, entry.getKey());

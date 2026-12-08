@@ -14,6 +14,7 @@ package io.github.espen7.tapio.cluster.singleton;
 
 import com.typesafe.config.Config;
 import io.github.espen7.tapio.actor.ActorSystem;
+import io.github.espen7.tapio.actor.NoSerializationVerificationNeeded;
 import io.github.espen7.tapio.cluster.Cluster;
 import io.github.espen7.tapio.coordination.lease.LeaseUsageSettings;
 
@@ -23,7 +24,7 @@ import java.util.Optional;
 /**
  * {@link ClusterSingletonManager} 配置参数。
  */
-public final class ClusterSingletonManagerSettings {
+public final class ClusterSingletonManagerSettings implements NoSerializationVerificationNeeded {
     private final String singletonName;
     private final Optional<String> role;
     private final Duration removalMargin;

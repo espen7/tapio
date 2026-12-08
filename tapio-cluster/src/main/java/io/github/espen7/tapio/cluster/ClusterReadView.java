@@ -46,11 +46,13 @@ public final class ClusterReadView {
         this.latestGossip = gossip;
         if (gossip.hasMember(selfUniqueAddress)) {
             this.selfMember = gossip.member(selfUniqueAddress);
+        } else if (this.selfMember.status() != MemberStatus.Removed && !gossip.members().isEmpty()) {
+            this.selfMember = this.selfMember.copy(MemberStatus.Removed);
         }
         Set<UniqueAddress> unreachUas = gossip.overview().reachability().allUnreachableOrTerminated();
         Set<Member> unreachMembers = new HashSet<>();
         for (UniqueAddress ua : unreachUas) {
-            if (gossip.hasMember(ua)) {
+            if (!ua.equals(selfUniqueAddress) && gossip.hasMember(ua)) {
                 unreachMembers.add(gossip.member(ua));
             }
         }

@@ -57,17 +57,16 @@ public final class DistributedData implements Extension {
     }
 
     private final ReplicatorSettings settings;
+    private final Cluster cluster;
     private final SelfUniqueAddress selfUniqueAddress;
     private final ActorRef replicator;
-    private final boolean terminated;
 
     private DistributedData(ExtendedActorSystem system) {
         this.settings = ReplicatorSettings.create(system);
-        Cluster cluster = Cluster.get(system);
+        this.cluster = Cluster.get(system);
         this.selfUniqueAddress = new SelfUniqueAddress(cluster.selfUniqueAddress());
-        Set<String> requiredRoles = settings.role().isEmpty() ? Set.of() : Set.of(settings.role());
-        this.terminated = cluster.isTerminated() || !cluster.selfRoles().containsAll(requiredRoles);
-        if (this.terminated) {
+        Set<String> requiredRoles = settings.roles();
+        if (cluster.isTerminated() || !cluster.selfRoles().containsAll(requiredRoles)) {
             LoggingAdapter log = Logging.getLogger(system, this, getClass());
             log.warning("Replicator points to dead letters. Node roles [{}], required [{}].",
                     cluster.selfRoles(), requiredRoles);
@@ -90,6 +89,6 @@ public final class DistributedData implements Extension {
 
     /** 返回当前节点是否未启用或已终止分布式数据副本。 */
     public boolean isTerminated() {
-        return terminated;
+        return cluster.isTerminated() || !cluster.selfRoles().containsAll(settings.roles());
     }
 }

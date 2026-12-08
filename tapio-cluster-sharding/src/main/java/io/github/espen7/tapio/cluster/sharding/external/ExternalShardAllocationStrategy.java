@@ -23,6 +23,7 @@ import io.github.espen7.tapio.cluster.ddata.LWWRegister;
 import io.github.espen7.tapio.cluster.ddata.LWWRegisterKey;
 import io.github.espen7.tapio.cluster.ddata.Replicator;
 import io.github.espen7.tapio.cluster.sharding.ShardAllocationStrategy;
+import io.github.espen7.tapio.pattern.AskTimeoutException;
 import io.github.espen7.tapio.pattern.Patterns;
 
 import java.time.Duration;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 
 /**
@@ -112,7 +114,16 @@ public final class ExternalShardAllocationStrategy implements ShardAllocationStr
                     }
                 }
             }
-            return leastLoadedOrRequester(requester, currentShardAllocations);
+            return requester;
+        }).exceptionally(ex -> {
+            Throwable cause = ex instanceof CompletionException ? ex.getCause() : ex;
+            if (cause instanceof AskTimeoutException) {
+                return requester;
+            }
+            if (ex instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new CompletionException(cause);
         });
     }
 
@@ -120,7 +131,7 @@ public final class ExternalShardAllocationStrategy implements ShardAllocationStr
     public CompletionStage<Set<String>> rebalance(
             Map<ActorRef, List<String>> currentShardAllocations,
             Set<String> rebalanceInProgress) {
-        if (!rebalanceInProgress.isEmpty() || currentShardAllocations.size() <= 1) {
+        if (currentShardAllocations.size() <= 1) {
             return CompletableFuture.completedFuture(Set.of());
         }
         return Patterns.ask(stateActor, GetAllLocations.INSTANCE, timeout).thenApply(resp -> {
@@ -133,6 +144,9 @@ public final class ExternalShardAllocationStrategy implements ShardAllocationStr
             for (Map.Entry<ActorRef, List<String>> entry : currentShardAllocations.entrySet()) {
                 Address currentAddr = regionAddress(entry.getKey());
                 for (String shardId : entry.getValue()) {
+                    if (rebalanceInProgress.contains(shardId)) {
+                        continue;
+                    }
                     Address desired = locs.locations().get(shardId);
                     if (desired != null && !desired.equals(currentAddr) && availableNodes.contains(desired)) {
                         toMove.add(shardId);
@@ -140,25 +154,20 @@ public final class ExternalShardAllocationStrategy implements ShardAllocationStr
                 }
             }
             return toMove;
+        }).exceptionally(ex -> {
+            Throwable cause = ex instanceof CompletionException ? ex.getCause() : ex;
+            if (cause instanceof AskTimeoutException) {
+                return Set.of();
+            }
+            if (ex instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new CompletionException(cause);
         });
     }
 
     private Address regionAddress(ActorRef region) {
         Address addr = region.path().address();
         return addr.host() == null ? Cluster.get(system).selfAddress() : addr;
-    }
-
-    private static ActorRef leastLoadedOrRequester(
-            ActorRef requester,
-            Map<ActorRef, List<String>> currentShardAllocations) {
-        ActorRef best = requester;
-        int min = Integer.MAX_VALUE;
-        for (Map.Entry<ActorRef, List<String>> entry : currentShardAllocations.entrySet()) {
-            if (entry.getValue().size() < min) {
-                min = entry.getValue().size();
-                best = entry.getKey();
-            }
-        }
-        return best;
     }
 }

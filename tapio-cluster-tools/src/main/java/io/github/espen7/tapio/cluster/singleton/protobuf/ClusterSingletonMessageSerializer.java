@@ -13,6 +13,7 @@
 package io.github.espen7.tapio.cluster.singleton.protobuf;
 
 import io.github.espen7.tapio.actor.ExtendedActorSystem;
+import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.cluster.singleton.ClusterSingletonManager;
 import io.github.espen7.tapio.serialization.BaseSerializer;
 import io.github.espen7.tapio.serialization.SerializerWithStringManifest;
@@ -22,6 +23,7 @@ import java.io.NotSerializableException;
 /**
  * 集群单例交接协议消息序列化器。
  */
+@InternalApi
 public final class ClusterSingletonMessageSerializer extends SerializerWithStringManifest implements BaseSerializer {
 
     private static final String HAND_OVER_TO_ME_MANIFEST = "A";
@@ -62,7 +64,14 @@ public final class ClusterSingletonMessageSerializer extends SerializerWithStrin
 
     @Override
     public byte[] toBinary(Object o) {
-        return EMPTY_BYTES;
+        return switch (o) {
+            case ClusterSingletonManager.HandOverToMe ignored -> EMPTY_BYTES;
+            case ClusterSingletonManager.HandOverInProgress ignored -> EMPTY_BYTES;
+            case ClusterSingletonManager.HandOverDone ignored -> EMPTY_BYTES;
+            case ClusterSingletonManager.TakeOverFromMe ignored -> EMPTY_BYTES;
+            default -> throw new IllegalArgumentException(
+                    "Can't serialize object of type " + o.getClass() + " in [" + getClass().getName() + "]");
+        };
     }
 
     @Override

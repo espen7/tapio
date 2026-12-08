@@ -173,7 +173,27 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
                     Collections.unmodifiableSet(nextUnallocated));
         }
 
-        public State withRegionTerminated(ActorRef region) {
+        public State withShardHomeDeallocated(String shardId, boolean rememberEntities) {
+            if (rememberEntities) {
+                return withShardHomeDeallocated(shardId);
+            }
+            ActorRef owner = shards.get(shardId);
+            Map<String, ActorRef> nextShards = new HashMap<>(shards);
+            nextShards.remove(shardId);
+            Map<ActorRef, List<String>> nextRegions = new HashMap<>(regions);
+            if (owner != null && nextRegions.containsKey(owner)) {
+                List<String> updated = new ArrayList<>(nextRegions.get(owner));
+                updated.remove(shardId);
+                nextRegions.put(owner, Collections.unmodifiableList(updated));
+            }
+            return new State(
+                    Collections.unmodifiableMap(nextShards),
+                    Collections.unmodifiableMap(nextRegions),
+                    regionProxies,
+                    unallocatedShards);
+        }
+
+        public State withRegionTerminated(ActorRef region, boolean rememberEntities) {
             Map<ActorRef, List<String>> nextRegions = new HashMap<>(regions);
             List<String> lost = nextRegions.remove(region);
             Set<ActorRef> nextProxies = new HashSet<>(regionProxies);
@@ -184,7 +204,9 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
             if (lost != null) {
                 for (String s : lost) {
                     nextShards.remove(s);
-                    nextUnallocated.add(s);
+                    if (rememberEntities) {
+                        nextUnallocated.add(s);
+                    }
                 }
             }
             return new State(
@@ -192,6 +214,10 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
                     Collections.unmodifiableMap(nextRegions),
                     Collections.unmodifiableSet(nextProxies),
                     Collections.unmodifiableSet(nextUnallocated));
+        }
+
+        public State withRegionTerminated(ActorRef region) {
+            return withRegionTerminated(region, true);
         }
     }
 
@@ -278,7 +304,9 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
         for (ActorRef proxy : state.regionProxies()) {
             getContext().watch(proxy);
         }
-        unallocatedToRestart.addAll(state.unallocatedShards());
+        if (settings.rememberEntities()) {
+            unallocatedToRestart.addAll(state.unallocatedShards());
+        }
         for (int i = 0; i < stashedWhileInitializing.size(); i++) {
             getSelf().tell(stashedWhileInitializing.get(i), stashedSenders.get(i));
         }
@@ -323,9 +351,7 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
             persistState();
         }
         region.tell(new Internal.RegisterAck(getSelf()), getSelf());
-        if (!state.regions().isEmpty()) {
-            region.tell(new Internal.ShardHomes(state.regions()), getSelf());
-        }
+        informAboutCurrentShards(region);
         restartRememberedShards();
     }
 
@@ -336,8 +362,24 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
             persistState();
         }
         proxy.tell(new Internal.RegisterAck(getSelf()), getSelf());
-        if (!state.regions().isEmpty()) {
-            proxy.tell(new Internal.ShardHomes(state.regions()), getSelf());
+        informAboutCurrentShards(proxy);
+    }
+
+    private void informAboutCurrentShards(ActorRef target) {
+        if (state.shards().isEmpty()) {
+            return;
+        }
+        Map<ActorRef, List<String>> activeHomes = new HashMap<>();
+        for (Map.Entry<ActorRef, List<String>> entry : state.regions().entrySet()) {
+            List<String> available = entry.getValue().stream()
+                    .filter(s -> !rebalanceInProgress.containsKey(s) && !handOffInProgress.contains(s))
+                    .toList();
+            if (!available.isEmpty()) {
+                activeHomes.put(entry.getKey(), available);
+            }
+        }
+        if (!activeHomes.isEmpty()) {
+            target.tell(new Internal.ShardHomes(activeHomes), getSelf());
         }
     }
 
@@ -439,7 +481,7 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
 
     private void handleShardStopped(String shardId) {
         handOffInProgress.remove(shardId);
-        state = state.withShardHomeDeallocated(shardId);
+        state = state.withShardHomeDeallocated(shardId, settings.rememberEntities());
         persistState();
         if (settings.rememberEntities() && !state.regions().isEmpty()) {
             unallocatedToRestart.add(shardId);
@@ -452,11 +494,27 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
         if (!wasRegionOrProxy) {
             return;
         }
-        for (Set<ActorRef> pending : rebalanceInProgress.values()) {
-            pending.remove(region);
+        List<String> lostShards = state.regions().get(region);
+        if (lostShards != null) {
+            handOffInProgress.removeAll(lostShards);
         }
-        state = state.withRegionTerminated(region);
+        List<String> readyToHandOff = new ArrayList<>();
+        for (Map.Entry<String, Set<ActorRef>> entry : rebalanceInProgress.entrySet()) {
+            entry.getValue().remove(region);
+            if (entry.getValue().isEmpty()) {
+                readyToHandOff.add(entry.getKey());
+            }
+        }
+        state = state.withRegionTerminated(region, settings.rememberEntities());
         persistState();
+        for (String shardId : readyToHandOff) {
+            rebalanceInProgress.remove(shardId);
+            ActorRef owner = state.shards().get(shardId);
+            if (owner != null) {
+                handOffInProgress.add(shardId);
+                owner.tell(new Internal.HandOff(shardId), getSelf());
+            }
+        }
         if (settings.rememberEntities()) {
             unallocatedToRestart.addAll(state.unallocatedShards());
             restartRememberedShards();
@@ -464,7 +522,7 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
     }
 
     protected final void restartRememberedShards() {
-        if (state.regions().isEmpty() || unallocatedToRestart.isEmpty()) {
+        if (!settings.rememberEntities() || state.regions().isEmpty() || unallocatedToRestart.isEmpty()) {
             return;
         }
         for (String shardId : List.copyOf(unallocatedToRestart)) {

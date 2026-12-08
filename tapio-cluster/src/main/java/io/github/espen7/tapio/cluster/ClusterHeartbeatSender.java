@@ -124,7 +124,9 @@ public final class ClusterHeartbeatSender extends AbstractLoggingActor
         }
         for (UniqueAddress old : activeTargets) {
             if (!next.contains(old)) {
-                failureDetector.remove(old.address());
+                if (!allMembers.contains(old) || failureDetector.isAvailable(old.address())) {
+                    failureDetector.remove(old.address());
+                }
             }
         }
         this.activeTargets = Collections.unmodifiableSet(next);

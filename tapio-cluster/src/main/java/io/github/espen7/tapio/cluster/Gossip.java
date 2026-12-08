@@ -208,6 +208,9 @@ public final class Gossip implements Serializable {
 
         Reachability mergedReach = this.overview.reachability().merge(allowedUas, that.overview.reachability());
         VectorClock mergedVersion = this.version.merge(that.version);
+        for (UniqueAddress tomb : mergedTombstones.keySet()) {
+            mergedVersion = mergedVersion.prune(vclockName(tomb));
+        }
         return new Gossip(
                 mergedMembers,
                 new GossipOverview(Set.of(), mergedReach),
@@ -219,19 +222,21 @@ public final class Gossip implements Serializable {
         if (a.status() == b.status()) {
             return a.upNumber() <= b.upNumber() ? a : b;
         }
-        if (a.status() == MemberStatus.Down) return a;
-        if (b.status() == MemberStatus.Down) return b;
-        if (a.status() == MemberStatus.Removed) return a;
-        if (b.status() == MemberStatus.Removed) return b;
-        if (a.status() == MemberStatus.Exiting) return a;
-        if (b.status() == MemberStatus.Exiting) return b;
-        if (a.status() == MemberStatus.Leaving) return a;
-        if (b.status() == MemberStatus.Leaving) return b;
-        if (a.status() == MemberStatus.Up) return a;
-        if (b.status() == MemberStatus.Up) return b;
-        if (a.status() == MemberStatus.WeaklyUp) return a;
-        if (b.status() == MemberStatus.WeaklyUp) return b;
-        return a;
+        return statusPriority(a.status()) >= statusPriority(b.status()) ? a : b;
+    }
+
+    private static int statusPriority(MemberStatus status) {
+        return switch (status) {
+            case Removed -> 9;
+            case ReadyForShutdown -> 8;
+            case Down -> 7;
+            case Exiting -> 6;
+            case Leaving -> 5;
+            case PreparingForShutdown -> 4;
+            case Up -> 3;
+            case WeaklyUp -> 2;
+            case Joining -> 1;
+        };
     }
 
     /**
@@ -241,13 +246,30 @@ public final class Gossip implements Serializable {
      * @return 已收敛返回 {@code true}
      */
     public boolean convergence(UniqueAddress selfUniqueAddress) {
-        Set<UniqueAddress> unreachable = overview.reachability().allUnreachableOrTerminated();
+        Set<UniqueAddress> downed = new HashSet<>();
+        boolean hasNonJoining = false;
+        for (Member m : members) {
+            if (m.status() == MemberStatus.Down) {
+                downed.add(m.uniqueAddress());
+            } else if (m.status() != MemberStatus.Joining && m.status() != MemberStatus.WeaklyUp) {
+                hasNonJoining = true;
+            }
+        }
+        Set<UniqueAddress> unreachable = new HashSet<>();
+        for (Reachability.Record r : overview.reachability().records()) {
+            if (!downed.contains(r.observer()) && r.status() != Reachability.ReachabilityStatus.Reachable) {
+                unreachable.add(r.subject());
+            }
+        }
         for (Member m : members) {
             if (m.status() == MemberStatus.Down) {
                 continue;
             }
             if (unreachable.contains(m.uniqueAddress())) {
                 return false;
+            }
+            if (hasNonJoining && (m.status() == MemberStatus.Joining || m.status() == MemberStatus.WeaklyUp)) {
+                continue;
             }
             if (!overview.seen().contains(m.uniqueAddress())) {
                 return false;

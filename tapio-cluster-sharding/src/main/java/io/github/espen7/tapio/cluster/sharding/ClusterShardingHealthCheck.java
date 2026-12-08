@@ -16,11 +16,13 @@ import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSystem;
 import io.github.espen7.tapio.cluster.Cluster;
 import io.github.espen7.tapio.cluster.MemberStatus;
+import io.github.espen7.tapio.pattern.AskTimeoutException;
 import io.github.espen7.tapio.pattern.Patterns;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -60,14 +62,13 @@ public final class ClusterShardingHealthCheck implements Supplier<CompletionStag
             return CompletableFuture.completedFuture(true);
         }
         MemberStatus status = Cluster.get(system).selfMember().status();
-        if (status == MemberStatus.Joining || status == MemberStatus.Removed) {
-            return CompletableFuture.completedFuture(true);
-        }
-        if (startedTimestamp == 0L) {
-            startedTimestamp = System.nanoTime();
-        } else if (System.nanoTime() - startedTimestamp >= settings.disabledAfter().toNanos()) {
-            registered = true;
-            return CompletableFuture.completedFuture(true);
+        if (status == MemberStatus.Up || status == MemberStatus.WeaklyUp) {
+            if (startedTimestamp == 0L) {
+                startedTimestamp = System.nanoTime();
+            } else if (System.nanoTime() - startedTimestamp >= settings.disabledAfter().toNanos()) {
+                registered = true;
+                return CompletableFuture.completedFuture(true);
+            }
         }
         List<CompletableFuture<Boolean>> checks = new ArrayList<>();
         for (String name : settings.names()) {
@@ -76,7 +77,16 @@ public final class ClusterShardingHealthCheck implements Supplier<CompletionStag
                     .ask(region, ShardRegion.GetCurrentRegions.INSTANCE, settings.timeout())
                     .toCompletableFuture()
                     .thenApply(resp -> resp instanceof ShardRegion.CurrentRegions cr && !cr.regions().isEmpty())
-                    .exceptionally(err -> false);
+                    .exceptionally(err -> {
+                        Throwable cause = err instanceof CompletionException ce ? ce.getCause() : err;
+                        if (cause instanceof AskTimeoutException) {
+                            return false;
+                        }
+                        if (err instanceof RuntimeException re) {
+                            throw re;
+                        }
+                        throw new CompletionException(cause);
+                    });
             checks.add(f);
         }
         return CompletableFuture.allOf(checks.toArray(CompletableFuture[]::new)).thenApply(v -> {

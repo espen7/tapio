@@ -98,6 +98,19 @@ public final class Reachability implements Serializable {
     }
 
     private Reachability change(UniqueAddress observer, UniqueAddress subject, ReachabilityStatus status) {
+        Record existing = null;
+        for (Record r : records) {
+            if (r.observer().equals(observer) && r.subject().equals(subject)) {
+                existing = r;
+                break;
+            }
+        }
+        if (existing == null && status == ReachabilityStatus.Reachable) {
+            return this;
+        }
+        if (existing != null && (existing.status() == ReachabilityStatus.Terminated || existing.status() == status)) {
+            return this;
+        }
         long nextVersion = versions.getOrDefault(observer, 0L) + 1L;
         Map<UniqueAddress, Long> nextVersions = new HashMap<>(versions);
         nextVersions.put(observer, nextVersion);
@@ -137,14 +150,25 @@ public final class Reachability implements Serializable {
         for (UniqueAddress obs : allObservers) {
             long v1 = this.versions.getOrDefault(obs, 0L);
             long v2 = other.versions.getOrDefault(obs, 0L);
-            Reachability winner = v1 >= v2 ? this : other;
+            Reachability winner;
+            if (v1 > v2) {
+                winner = this;
+            } else if (v2 > v1) {
+                winner = other;
+            } else {
+                boolean has1 = this.records.stream().anyMatch(r -> r.observer().equals(obs));
+                boolean has2 = other.records.stream().anyMatch(r -> r.observer().equals(obs));
+                winner = (has1 && has2) ? this : null;
+            }
             long winVer = Math.max(v1, v2);
             if (winVer > 0) {
                 mergedVersions.put(obs, winVer);
             }
-            for (Record r : winner.records) {
-                if (r.observer().equals(obs) && allowed.contains(r.subject())) {
-                    mergedRecords.add(r);
+            if (winner != null) {
+                for (Record r : winner.records) {
+                    if (r.observer().equals(obs) && allowed.contains(r.subject())) {
+                        mergedRecords.add(r);
+                    }
                 }
             }
         }
@@ -227,12 +251,12 @@ public final class Reachability implements Serializable {
     @Override
     public boolean equals(Object obj) {
         return obj instanceof Reachability other
-                && records.equals(other.records)
-                && versions.equals(other.versions);
+                && versions.equals(other.versions)
+                && new HashSet<>(records).equals(new HashSet<>(other.records));
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(records, versions);
+        return Objects.hash(new HashSet<>(records), versions);
     }
 }

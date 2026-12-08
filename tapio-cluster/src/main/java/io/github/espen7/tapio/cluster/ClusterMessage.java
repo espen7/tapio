@@ -14,9 +14,11 @@ package io.github.espen7.tapio.cluster;
 
 import io.github.espen7.tapio.annotation.InternalApi;
 
+import java.io.Serializable;
+
 /**
  * INTERNAL API：由 {@code ClusterMessageSerializer} 统一序列化的集群内部消息标记接口。
  */
 @InternalApi
-public interface ClusterMessage {
+public interface ClusterMessage extends Serializable {
 }

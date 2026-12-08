@@ -103,6 +103,7 @@ public final class Cluster implements Extension {
         this.clusterCoreDaemon = system.systemActorOf(
                 ClusterDaemon.props(settings, selfUniqueAddress, readView, failureDetector),
                 "cluster-core-daemon");
+        system.registerOnTermination(() -> terminating.set(true));
         if (!settings.SeedNodes.isEmpty()) {
             joinSeedNodes(settings.SeedNodes);
         }
@@ -180,6 +181,15 @@ public final class Cluster implements Extension {
             ActorRef subscriber,
             ClusterEvent.SubscriptionInitialStateMode initialStateMode,
             Class<?>... to) {
+        if (to == null || to.length == 0) {
+            throw new IllegalArgumentException("At least one `ClusterDomainEvent` class is required");
+        }
+        for (Class<?> c : to) {
+            if (c == null || !ClusterEvent.ClusterDomainEvent.class.isAssignableFrom(c)) {
+                throw new IllegalArgumentException(
+                        "Subscribe to `ClusterDomainEvent` or subclasses, was [" + c + "]");
+            }
+        }
         clusterCoreDaemon.tell(new ClusterDaemon.Subscribe(subscriber, initialStateMode, Set.of(to)), ActorRef.noSender);
     }
 
@@ -211,13 +221,17 @@ public final class Cluster implements Extension {
         clusterCoreDaemon.tell(new ClusterDaemon.SendCurrentClusterState(receiver), ActorRef.noSender);
     }
 
+    private Address fillLocal(Address address) {
+        return (address.host() == null || address.port() == null) ? selfAddress() : address;
+    }
+
     /**
      * 加入指定地址所在的集群。
      *
      * @param address 目标集群节点地址
      */
     public void join(Address address) {
-        clusterCoreDaemon.tell(new ClusterMessages.JoinTo(address), ActorRef.noSender);
+        clusterCoreDaemon.tell(new ClusterMessages.JoinTo(fillLocal(address)), ActorRef.noSender);
     }
 
     /**
@@ -226,7 +240,9 @@ public final class Cluster implements Extension {
      * @param seedNodes 种子节点地址列表
      */
     public void joinSeedNodes(List<Address> seedNodes) {
-        clusterCoreDaemon.tell(new ClusterMessages.JoinSeedNodes(List.copyOf(seedNodes)), ActorRef.noSender);
+        clusterCoreDaemon.tell(
+                new ClusterMessages.JoinSeedNodes(seedNodes.stream().map(this::fillLocal).toList()),
+                ActorRef.noSender);
     }
 
     /**
@@ -235,7 +251,7 @@ public final class Cluster implements Extension {
      * @param address 目标节点地址
      */
     public void leave(Address address) {
-        clusterCoreDaemon.tell(new ClusterMessages.Leave(address), ActorRef.noSender);
+        clusterCoreDaemon.tell(new ClusterMessages.Leave(fillLocal(address)), ActorRef.noSender);
     }
 
     /**
@@ -244,7 +260,7 @@ public final class Cluster implements Extension {
      * @param address 目标节点地址
      */
     public void down(Address address) {
-        clusterCoreDaemon.tell(new ClusterMessages.Down(address), ActorRef.noSender);
+        clusterCoreDaemon.tell(new ClusterMessages.Down(fillLocal(address)), ActorRef.noSender);
     }
 
     /**

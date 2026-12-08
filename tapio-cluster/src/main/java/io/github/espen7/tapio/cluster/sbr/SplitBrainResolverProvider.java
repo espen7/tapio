@@ -38,6 +38,9 @@ public class SplitBrainResolverProvider extends DowningProvider {
 
     @Override
     public Duration downRemovalMargin() {
+        if (!settings.DownRemovalMargin.isZero()) {
+            return settings.DownRemovalMargin;
+        }
         return settings.config.getDuration("tapio.cluster.split-brain-resolver.stable-after");
     }
 

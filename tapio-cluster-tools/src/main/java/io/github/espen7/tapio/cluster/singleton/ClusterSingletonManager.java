@@ -97,8 +97,10 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
     }
 
     private static final Comparator<Member> AGE_ORDERING = (a, b) -> {
-        if (a.equals(b)) return 0;
-        return a.isOlderThan(b) ? -1 : 1;
+        if (a.uniqueAddress().equals(b.uniqueAddress())) return 0;
+        if (a.isOlderThan(b)) return -1;
+        if (b.isOlderThan(a)) return 1;
+        return a.uniqueAddress().compareTo(b.uniqueAddress());
     };
 
     private final Props singletonProps;
@@ -209,7 +211,7 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
                 state = State.YOUNGER;
             }
         }
-        oldestChangedBuffer.remove(m);
+        oldestChangedBuffer.removeIf(existing -> existing.uniqueAddress().equals(m.uniqueAddress()));
         oldestChangedBuffer.add(m);
         evaluateOldest();
     }
@@ -218,7 +220,7 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
         if (!matchesRole(m)) {
             return;
         }
-        oldestChangedBuffer.remove(m);
+        oldestChangedBuffer.removeIf(existing -> existing.uniqueAddress().equals(m.uniqueAddress()));
         if (m.status() == MemberStatus.Up) {
             oldestChangedBuffer.add(m);
         }
@@ -226,10 +228,14 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
     }
 
     private void onMemberRemoved(Member m) {
+        if (m.uniqueAddress().equals(cluster.selfUniqueAddress())) {
+            getContext().stop(getSelf());
+            return;
+        }
         if (!matchesRole(m)) {
             return;
         }
-        oldestChangedBuffer.remove(m);
+        oldestChangedBuffer.removeIf(existing -> existing.uniqueAddress().equals(m.uniqueAddress()));
         if (state == State.BECOMING_OLDEST && previousOldest != null
                 && previousOldest.uniqueAddress().equals(m.uniqueAddress())) {
             cancelRetry();
@@ -307,6 +313,15 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
 
     private void onHandOverDone(ActorRef sender) {
         if (state == State.BECOMING_OLDEST) {
+            if (previousOldest != null) {
+                Address senderAddr = sender.path().address();
+                Address expectedAddr = previousOldest.address();
+                boolean sameNode = senderAddr.equals(expectedAddr)
+                        || (senderAddr.host() == null && expectedAddr.equals(cluster.selfAddress()));
+                if (!sameNode) {
+                    return;
+                }
+            }
             cancelRetry();
             previousOldest = null;
             tryStartOldest();
@@ -331,8 +346,6 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
         }
         if (state == State.HANDING_OVER) {
             finishHandOver();
-        } else if (state == State.OLDEST) {
-            tryStartOldest();
         }
     }
 
@@ -379,6 +392,12 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
     private void onAcquireLeaseResult(AcquireLeaseResult result) {
         acquiringLease = false;
         if (result.acquired()) {
+            if (state != State.BECOMING_OLDEST && state != State.OLDEST) {
+                if (lease != null) {
+                    lease.release();
+                }
+                return;
+            }
             holdingLease = true;
             tryStartOldest();
         } else {

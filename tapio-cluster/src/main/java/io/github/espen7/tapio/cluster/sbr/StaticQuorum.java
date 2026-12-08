@@ -36,6 +36,9 @@ public final class StaticQuorum extends DowningStrategy {
             List<Member> eligible,
             List<Member> reachableEligible,
             List<Member> unreachableEligible) {
+        if (eligible.size() > size * 2 - 1) {
+            return Decision.DOWN_ALL;
+        }
         return reachableEligible.size() >= size
                 ? Decision.DOWN_UNREACHABLE
                 : Decision.DOWN_REACHABLE;
