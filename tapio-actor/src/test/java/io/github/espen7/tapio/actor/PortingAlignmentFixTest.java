@@ -267,8 +267,8 @@ class PortingAlignmentFixTest {
             CountDownLatch opened = new CountDownLatch(1);
             CircuitBreaker breaker = CircuitBreaker.create(
                             system.scheduler(), 1, Duration.ofMillis(30), Duration.ofSeconds(1))
-                    .onOpen(opened::countDown)
-                    .withExponentialBackoff(Duration.ofSeconds(5));
+                    .withExponentialBackoff(Duration.ofSeconds(5))
+                    .onOpen(opened::countDown);
 
             assertThrows(TimeoutException.class, () -> breaker.callWithSyncCircuitBreaker(() -> {
                 Thread.sleep(60);

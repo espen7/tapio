@@ -47,6 +47,9 @@ public final class BackoffOnStopSupervisor extends AbstractBackoffSupervisor {
                     oneForOne.maxNrOfRetries(), oneForOne.withinTimeRange(),
                     ex -> {
                         SupervisorStrategy.Directive fallback = defaultDecider.apply(ex);
+                        if (fallback == null) {
+                            fallback = SupervisorStrategy.Directive.Escalate;
+                        }
                         SupervisorStrategy.Directive directive = oneForOne.decider().apply(ex);
                         return directive != null ? directive : fallback;
                     },

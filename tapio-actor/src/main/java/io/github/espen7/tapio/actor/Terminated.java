@@ -46,8 +46,26 @@ public final class Terminated implements AutoReceivedMessage, PossiblyHarmful, D
         return existenceConfirmed;
     }
 
+    public boolean getExistenceConfirmed() {
+        return existenceConfirmed;
+    }
+
     public boolean addressTerminated() {
         return addressTerminated;
+    }
+
+    public boolean getAddressTerminated() {
+        return addressTerminated;
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        return this == obj || (obj instanceof Terminated other && java.util.Objects.equals(actor, other.actor));
+    }
+
+    @Override
+    public int hashCode() {
+        return java.util.Objects.hashCode(actor);
     }
 
     @Override

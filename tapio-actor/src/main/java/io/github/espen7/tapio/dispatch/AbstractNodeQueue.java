@@ -107,15 +107,12 @@ public abstract class AbstractNodeQueue<T> extends AtomicReference<AbstractNodeQ
     @SuppressWarnings("unchecked")
     public final int count() {
         int count = 0;
-        Node<T> head = get();
-        Node<T> current = (Node<T>) tailHandle.getAcquire(this);
-        while (true) {
-            Node<T> next = current.next();
-            if (next == null || current == head) {
-                break;
-            }
-            if (count < Integer.MAX_VALUE) count++;
-            current = next;
+        final Node<T> head = get();
+        for (Node<T> n = ((Node<T>) tailHandle.getAcquire(this)).next();
+             n != null && count < Integer.MAX_VALUE;
+             n = n.next()) {
+            ++count;
+            if (n == head) break;
         }
         return count;
     }

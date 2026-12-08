@@ -47,43 +47,15 @@ public final class UnboundedMailbox implements MailboxType, ProducesMessageQueue
     /**
      * 不限制容量的普通消息队列。
      */
-    public static class MessageQueue
+    public static class MessageQueue extends ConcurrentLinkedQueue<Envelope>
             implements UnboundedQueueBasedMessageQueue {
-        private final ConcurrentLinkedQueue<Envelope> queue = new ConcurrentLinkedQueue<>();
-
         /** 创建空队列。 */
         public MessageQueue() {
         }
 
         @Override
-        public Queue<Envelope> queue() {
-            return queue;
-        }
-
-        @Override
-        public void enqueue(ActorRef receiver, Envelope handle) {
-            queue.add(handle);
-        }
-
-        @Override
-        public Envelope dequeue() {
-            return queue.poll();
-        }
-
-        @Override
-        public int numberOfMessages() {
-            return queue.size();
-        }
-
-        @Override
-        public boolean hasMessages() {
-            return !queue.isEmpty();
-        }
-
-        @Override
-        public void cleanUp(ActorRef owner, io.github.espen7.tapio.dispatch.MessageQueue deadLetters) {
-            Envelope message;
-            while ((message = dequeue()) != null) deadLetters.enqueue(owner, message);
+        public final Queue<Envelope> queue() {
+            return this;
         }
     }
 }

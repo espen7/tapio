@@ -125,7 +125,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
     static final ThreadLocal<LinkedList<ActorContext>> contextStack = ThreadLocal.withInitial(LinkedList::new);
     private Actor _actor;
     /** 当前处理的 Envelope，供 ActorContext.sender() 读取。 */
-    private volatile Envelope currentMessage;
+    private Envelope currentMessage;
     private FailedInfo _failed = NoFailedInfo.INSTANCE;
 
     /**
@@ -281,6 +281,19 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
             terminatedQueued.putIfAbsent(notification.actor, customMessage);
         }
         if (childrenRefs().getByRef(notification.actor) != null) handleChildTerminated(notification.actor);
+    }
+
+    protected void addressTerminated(Address address) {
+        Set<ActorRef> remaining = new HashSet<>(watchedBy);
+        if (remaining.removeIf(ref -> address.equals(ref.path().address()))) {
+            watchedBy = Set.copyOf(remaining);
+        }
+        for (ActorRef watched : watching.keySet()) {
+            if (address.equals(watched.path().address())) {
+                self.sendSystemMessage(new DeathWatchNotification(
+                        watched, childrenRefs().getByRef(watched) != null, true));
+            }
+        }
     }
 
     protected void receivedTerminated(Terminated terminated) throws Exception {
@@ -572,6 +585,8 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
             }
         } else if (message instanceof Identify identify) {
             sender().tell(new ActorIdentity(identify.messageId(), Optional.of(self)), self);
+        } else if (message instanceof AddressTerminated terminated) {
+            addressTerminated(terminated.address());
         } else {
             throw new RuntimeException("Unexpected message for autoreceive: " + message);
         }

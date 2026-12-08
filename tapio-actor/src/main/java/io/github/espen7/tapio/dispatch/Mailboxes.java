@@ -52,6 +52,9 @@ public final class Mailboxes {
     private final Map<Class<?>, String> mailboxBindings;
     private final ConcurrentHashMap<String, MailboxType> mailboxTypeConfigurators = new ConcurrentHashMap<>();
     private final Config defaultMailboxConfig;
+    private final java.util.concurrent.atomic.AtomicReference<Map<String, Integer>> stashCapacityCache =
+            new java.util.concurrent.atomic.AtomicReference<>(Map.of());
+    private final int defaultStashCapacity;
     private volatile boolean mailboxNonZeroPushTimeoutWarningIssued;
 
     /**
@@ -67,6 +70,7 @@ public final class Mailboxes {
         this.deadLetterMailbox = createDeadLetterMailbox(deadLetters);
         this.defaultMailboxConfig = settings.config().getConfig(DefaultMailboxId);
         this.mailboxBindings = loadMailboxBindings();
+        this.defaultStashCapacity = stashCapacityFromConfig(Dispatchers.DefaultDispatcherId, DefaultMailboxId);
     }
 
     private static Mailbox createDeadLetterMailbox(ActorRef deadLetters) {
@@ -333,20 +337,34 @@ public final class Mailboxes {
      */
     @InternalApi
     public int stashCapacity(String dispatcher, String mailbox) {
-        if (!DefaultMailboxId.equals(mailbox)) {
-            Config mailboxConfig = settings.config().getConfig(mailbox);
-            if (!Dispatchers.DefaultDispatcherId.equals(dispatcher) && settings.config().hasPath(dispatcher)) {
-                return mailboxConfig
-                        .withFallback(settings.config().getConfig(dispatcher))
-                        .withFallback(defaultMailboxConfig)
-                        .getInt("stash-capacity");
+        if (Dispatchers.DefaultDispatcherId.equals(dispatcher) && DefaultMailboxId.equals(mailbox)) {
+            return defaultStashCapacity;
+        }
+        String key = dispatcher + "-" + mailbox;
+        Map<String, Integer> cache = stashCapacityCache.get();
+        Integer cached = cache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        int value = stashCapacityFromConfig(dispatcher, mailbox);
+        while (true) {
+            Map<String, Integer> current = stashCapacityCache.get();
+            Map<String, Integer> updated = new HashMap<>(current);
+            updated.put(key, value);
+            if (stashCapacityCache.compareAndSet(current, Map.copyOf(updated))) {
+                break;
             }
-            return mailboxConfig.withFallback(defaultMailboxConfig).getInt("stash-capacity");
         }
-        if (!Dispatchers.DefaultDispatcherId.equals(dispatcher) && settings.config().hasPath(dispatcher)) {
-            return settings.config().getConfig(dispatcher).withFallback(defaultMailboxConfig).getInt("stash-capacity");
-        }
-        return defaultMailboxConfig.getInt("stash-capacity");
+        return value;
+    }
+
+    private int stashCapacityFromConfig(String dispatcher, String mailbox) {
+        Config disp = Dispatchers.getConfig(settings.config(), dispatcher);
+        Config fallback = disp.withFallback(settings.config().getConfig(DefaultMailboxId));
+        Config config = DefaultMailboxId.equals(mailbox)
+                ? fallback
+                : settings.config().getConfig(mailbox).withFallback(fallback);
+        return config.getInt("stash-capacity");
     }
 
     private Config config(String id) {

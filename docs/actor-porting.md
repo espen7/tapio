@@ -1,6 +1,6 @@
 # Actor 源码移植记录
 
-移植对照基线为 Pekko commit `f9795b1abb35a68e6de294a2ea2716c481356060`。Java 包前缀为
+移植对照基线为 Pekko commit `d7e421a2d03c1e5d8f52efa33c1137308dd8963e`。Java 包前缀为
 `io.github.espen7.tapio`，相对包路径、class 名称和 method 名称尽量与 Pekko 一致。
 `ActorPath.Scheme` 统一提供 `tapio` ActorPath scheme 和 runtime 配置根；内部 `@InternalApi` 常量类 `io.github.espen7.tapio.actor.ConfigKeys` 集中收口 `tapio.*` 配置路径常量（Pekko 上游在各处直接内联 `"pekko.*"` 字符串，此常量表仅作 Java 侧内部配置键管理，不构成对外 Pekko 契约）。
 本记录按迁移批次更新；“本批对账完成”只表示所列契约已有实现和定向测试，不代表整个 Classic Actor
@@ -484,13 +484,13 @@ logging filter 和启动时配置日志仍未移植；serialization 不在当前
 - `ActorPath.toStringWithoutAddress` 只返回 path elements，不包含 address。
 
 Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.0 许可证。固定源码位于
-[Pekko actor/src/main](https://github.com/apache/pekko/tree/f9795b1abb35a68e6de294a2ea2716c481356060/actor/src/main)。
+[Pekko actor/src/main](https://github.com/apache/pekko/tree/d7e421a2d03c1e5d8f52efa33c1137308dd8963e/actor/src/main)。
 
 ## Extension、DynamicAccess 与虚拟线程执行器
 
 - `Extension`、`ExtensionId`、`AbstractExtensionId` 和 `ExtensionIdProvider` 对应上游 `actor/Extension.scala`。`ActorSystemImpl` 使用 `ConcurrentHashMap` + `CountDownLatch` 保证同一 `ExtensionId` 在多线程并发注册时只初始化一次，并在构造末尾按 `tapio.library-extensions`（失败即抛出）和 `tapio.extensions`（失败记录日志并跳过）自动加载扩展。
 - `DynamicAccess` 和 `ReflectiveDynamicAccess` 对应上游 `actor/DynamicAccess.scala` 和 `actor/ReflectiveDynamicAccess.scala`。Java 版本以 `Class<T>` 参数和 `List<Map.Entry<Class<?>, Object>>` 替代 Scala `ClassTag` 与 `Try`，内部复用 `MethodHandle` 与 `VarHandle` 缓存；`LocalActorRefProvider` 的 `SupervisorStrategyConfigurator` 与 `ActorSystemImpl.createScheduler` 已统一经由 `ExtendedActorSystem.dynamicAccess()` 实例化。
-- `VirtualThreadSupport`、`VirtualizedExecutorService` 和 `VirtualThreadExecutorConfigurator` 对应上游 `dispatch/VirtualThreadSupport.scala`、`dispatch/VirtualizedExecutorService.scala` 与 `fork-join-executor` / `thread-pool-executor` 的 `virtualize = on` 及 `executor = "virtual-thread-executor"`。Java 25 上直接使用公开 API `Thread.ofVirtual()` 和 `Executors.newThreadPerTaskExecutor`；绑定自定义底层 `scheduler` 字段时若 JVM 未开启 `--add-opens java.base/java.lang=ALL-UNNAMED`，则自动回退到 JVM 默认虚拟线程调度器。
+- `VirtualThreadSupport`、`VirtualizedExecutorService` 和 `VirtualThreadExecutorConfigurator` 对应上游 `dispatch/VirtualThreadSupport.scala`、`dispatch/VirtualizedExecutorService.scala` 与 `fork-join-executor` / `thread-pool-executor` 的 `virtualize = on` 及 `executor = "virtual-thread-executor"`。Java 25 上直接使用公开 API `Thread.ofVirtual()` 和 `Executors.newThreadPerTaskExecutor`；绑定自定义底层 `scheduler` 字段时按上游语义要求 JVM 开启 `--add-opens java.base/java.lang=ALL-UNNAMED`，未开启时抛出 `UnsupportedOperationException`。
 
 ## Timers、PipeTo、GracefulStop、Stash 与扩展邮箱
 
@@ -507,7 +507,7 @@ Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.
 - `FSM`、`AbstractFSM`、`FSMStateFunctionBuilder` 和 `FSMTransitionHandlerBuilder` 对应上游 `actor/FSM.scala`、`actor/AbstractFSM.scala` 与 `japi/pf/FSM*.scala`，支持状态超时（`FSM.StateTimeout`）、`onTransition`、`onTermination` 与 `whenUnhandled`。
 - `LoggingFilter`、`DefaultLoggingFilter`、`tapio.logging-filter` 和 `tapio.log-config-on-start`（以及 `ActorSystem.logConfiguration()`）对应上游 `event/Logging.scala` 与 `actor/ActorSystem.scala`。
 - `AbstractLoggingActorWithStash` 和 `AbstractActorWithUnrestrictedStash.unstashAll(Predicate<Object>)` 补齐了 `Stash` 体系的日志组合与过滤重放能力。
-- `PriorityQueueStabilizer`、`StablePriorityQueue` 和 `StablePriorityBlockingQueue` 对应上游 `util/StablePriorityQueue.scala`；`UnboundedPriorityMailbox.MessageQueue` 继承 `StablePriorityBlockingQueue<Envelope>`，保证相同优先级消息按 FIFO 顺序出队。
+- `PriorityQueueStabilizer`、`StablePriorityQueue` 和 `StablePriorityBlockingQueue` 对应上游 `util/StablePriorityQueue.scala`；`UnboundedPriorityMailbox.MessageQueue` 继承 `PriorityBlockingQueue<Envelope>`，`UnboundedStablePriorityMailbox.MessageQueue` 继承 `StablePriorityBlockingQueue<Envelope>`（保证相同优先级消息按 FIFO 顺序出队），两者均实现 `UnboundedQueueBasedMessageQueue`。
 - `NodeMessageQueue` 和 `SingleConsumerOnlyUnboundedMailbox` 对应上游 `dispatch/Mailbox.scala`，复用 `AbstractNodeQueue<Envelope>` 实现多生产者单消费者无界邮箱。
 - `RetrySupport.retry` 对应上游 `pattern/RetrySupport.scala`，支持立即重试、固定延迟、指数退避及自定义重试条件与延迟函数。
 - `Dispatchers.registerConfigurator` 对应上游 `dispatch/Dispatchers.scala`；`Setup` 与 `ActorSystemSetup` 对应上游 `actor/setup/ActorSystemSetup.scala`。
@@ -515,7 +515,10 @@ Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.
 ## 源码对齐与 Java 边界记录
 
 - **已对齐项**：
-  - `Slf4jLogger` 与 `Slf4jLogMarker` 已移至 `io.github.espen7.tapio.event.slf4j`（对应 `org.apache.pekko.event.slf4j`）；`TimerSchedulerImpl` 保留在 `actor.dungeon`（与 Pekko `actor/dungeon/TimerSchedulerImpl.scala` 一致）。
+  - `Slf4jLogger` 与 `Slf4jLogMarker` 已移至 `io.github.espen7.tapio.event.slf4j`（对应 `org.apache.pekko.event.slf4j`）；`TimerSchedulerImpl` 已移至 `io.github.espen7.tapio.actor`（与上游 `package org.apache.pekko.actor` 一致，且定时消息 `sender` 对齐为 `ActorRef.noSender`）。
+  - `NoScopeGiven` 修正为直接实现 `Scope`（与 `LocalScope` 并列）；`Nobody` 路径修正为 `RootActorPath(..., "/Nobody")`；`AddressTerminated` 补齐 `DeadLetterSuppression` 并在 `ActorCell.autoReceiveMessage` 中接入 `addressTerminated(Address)`；`Terminated` 补齐 `equals`/`hashCode` 与 JavaBean getter；`Props.withDeploy` 改为 `d.withFallback(deploy)`；`ActorSelection.toSerializationFormat` 对 `ActorRefWithCell` 附带 `getDefaultAddress()`；`AbstractNodeQueue.count()` 修正上限终止条件。
+  - `ActorSystemImpl` 改为在 `start()` 首位通过 `registerOnTermination(this::stopScheduler)` 注册调度器关闭，确保用户终止回调在调度器关闭前按 LIFO 顺序于 `dispatcher` 上执行；`CoordinatedShutdown` 移除 `CopyOnWriteArrayList`，改用 `StrictPhaseDefinition` 不可变任务集合与预建单例 `CoordinatedShutdownTerminationWatcher`。
+  - `UnboundedMailbox.MessageQueue` 改为直接继承 `ConcurrentLinkedQueue<Envelope>`；`MonitorableThreadFactory.TapioForkJoinWorkerThread` 实现 `BlockContext` 与 `TapioManagedBlocker`（调用 `ForkJoinPool.managedBlock`）；`Mailboxes.stashCapacity` 补齐 `stashCapacityCache` 与 `Dispatchers.getConfig` 别名解析；`CircuitBreaker` 移除重复监听器列表并修正同步调用与状态复制语义；`AbstractFSM`、`StdOutLogger`、`LoggingReceive`、`AskableActorRef`、`AskableActorSelection`、`AbstractBackoffSupervisor` 与 `BackoffOn*Supervisor` 修正已审计偏差。
   - 补齐 `MultipleConsumerSemantics`、`QueueBasedMessageQueue`、`UnboundedQueueBasedMessageQueue`、`BoundedQueueBasedMessageQueue`、`DequeBasedMessageQueue` 队列语义层级。
   - 补齐 `@DoNotInherit`、`@InternalApi`、`@InternalStableApi` 注解与 `NoSerializationVerificationNeeded`、`NoStackTrace`（含 `fillInStackTrace()` 返回 `this`）契约。
   - `DeadLetterMailbox` 已内聚为 `Mailboxes` 内部创建逻辑；移除非上游的 `ActorRef.tell(Object)` 1 参数重载、`ActorSystem.INTERNAL_DISPATCHER_ID`、`ActorCell.cancelReceiveTimeout()` 覆写及 `BackoffOnFailureOptions.withDefaultStoppingStrategy()`。
@@ -530,7 +533,7 @@ Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.
 
 ## Remoting、Cluster、DistributedData 与 Cluster Sharding
 
-在 `f9795b1abb35a68e6de294a2ea2716c481356060` 基线基础上，新增以下模块以支持分布式 Classic Actor 与集群分片：
+在 `d7e421a2d03c1e5d8f52efa33c1137308dd8963e` 基线基础上，新增以下模块以支持分布式 Classic Actor 与集群分片：
 
 - **`tapio-actor` 序列化与 SPI 准备**：
   - 移植 `io.github.espen7.tapio.serialization.*`（`Serializer`、`SerializerWithStringManifest`、`ByteBufferSerializer`、`BaseSerializer`、`Serialization`、`SerializationExtension`、`LongSerializer`、`IntSerializer`、`StringSerializer`、`BooleanSerializer`、`ByteArraySerializer`、`JavaSerializer`、`DisabledJavaSerializer`、`NullSerializer`）。

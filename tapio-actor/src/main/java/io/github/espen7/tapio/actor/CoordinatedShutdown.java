@@ -21,7 +21,9 @@ import io.github.espen7.tapio.event.LoggingAdapter;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -30,12 +32,10 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -121,10 +121,11 @@ public final class CoordinatedShutdown implements Extension {
     };
 
     private final Map<String, Phase> phases;
-    private final Map<String, CopyOnWriteArrayList<TaskDefinition>> tasks = new ConcurrentHashMap<>();
+    private final List<String> orderedPhases;
+    private final ConcurrentHashMap<String, StrictPhaseDefinition> registeredPhases = new ConcurrentHashMap<>();
     private final AtomicReference<Reason> runStarted = new AtomicReference<>();
     private final CompletableFuture<Done> runPromise = new CompletableFuture<>();
-    private final AtomicLong terminationWatcherSeq = new AtomicLong();
+    private volatile ActorRef terminationWatcher;
     private final LoggingAdapter log;
     private final Cancellable jvmShutdownHook;
     private volatile boolean runningJvmHook;
@@ -139,6 +140,7 @@ public final class CoordinatedShutdown implements Extension {
         this.log = Logging.getLogger(system, CoordinatedShutdown.class.getSimpleName(), CoordinatedShutdown.class);
         Config config = system.settings().config();
         this.phases = phasesFromConfig(config);
+        this.orderedPhases = computeOrderedPhases(this.phases);
         if (config.getBoolean(ConfigKeys.COORDINATED_SHUTDOWN_RUN_BY_JVM_SHUTDOWN_HOOK)) {
             this.jvmShutdownHook = addCancellableJvmShutdownHook(() -> {
                 runningJvmHook = true;
@@ -228,8 +230,8 @@ public final class CoordinatedShutdown implements Extension {
                                           Supplier<CompletionStage<Done>> task) {
         requirePhaseAndName(phase, taskName);
         Objects.requireNonNull(task, "task");
-        TaskDefinition definition = new TaskDefinition(taskName, task);
-        tasks.computeIfAbsent(phase, ignored -> new CopyOnWriteArrayList<>()).add(definition);
+        TaskDefinition definition = new TaskDefinition(phase, taskName, task);
+        registeredPhases.merge(phase, StrictPhaseDefinition.single(definition), StrictPhaseDefinition::merge);
         return definition;
     }
 
@@ -244,6 +246,21 @@ public final class CoordinatedShutdown implements Extension {
         addCancellableTask(phase, taskName, task);
     }
 
+    private ActorRef terminationWatcher() {
+        ActorRef current = terminationWatcher;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            if (terminationWatcher == null) {
+                terminationWatcher = system.systemActorOf(
+                        CoordinatedShutdownTerminationWatcher.props(),
+                        "CoordinatedShutdownTerminationWatcher");
+            }
+            return terminationWatcher;
+        }
+    }
+
     /**
      * 注册等待 Actor 终止的关闭任务。
      *
@@ -254,43 +271,20 @@ public final class CoordinatedShutdown implements Extension {
      */
     public void addActorTerminationTask(String phase, String taskName, ActorRef actor,
                                         Optional<Object> stopMsg) {
+        requirePhaseAndName(phase, taskName);
+        ActorRef watcher = terminationWatcher();
+        Duration phaseTimeout = timeout(phase);
         addTask(phase, taskName, () -> {
-            CompletableFuture<Done> result = new CompletableFuture<>();
             if (actor instanceof InternalActorRef internal && internal.isTerminated()) {
                 return CompletableFuture.completedFuture(Done.done());
             }
-            system.systemActorOf(Props.create(TerminationWatcher.class, actor, stopMsg, result),
-                    "CoordinatedShutdownTerminationWatcher-" + terminationWatcherSeq.incrementAndGet());
+            CompletableFuture<Done> result = new CompletableFuture<>();
+            long deadlineNanos = System.nanoTime() + phaseTimeout.toNanos();
+            watcher.tell(new CoordinatedShutdownTerminationWatcher.Watch(actor, phaseTimeout, deadlineNanos, result),
+                    ActorRef.noSender);
+            stopMsg.ifPresent(message -> actor.tell(message, ActorRef.noSender));
             return result;
         });
-    }
-
-    private static final class TerminationWatcher extends AbstractActor {
-        private final ActorRef target;
-        private final Optional<Object> stopMsg;
-        private final CompletableFuture<Done> result;
-
-        private TerminationWatcher(ActorRef target, Optional<Object> stopMsg, CompletableFuture<Done> result) {
-            this.target = target;
-            this.stopMsg = stopMsg;
-            this.result = result;
-        }
-
-        @Override
-        public void preStart() {
-            getContext().watch(target);
-            stopMsg.ifPresent(message -> target.tell(message, getSelf()));
-        }
-
-        @Override
-        public Receive createReceive() {
-            return receiveBuilder()
-                    .match(Terminated.class, terminated -> {
-                        result.complete(Done.done());
-                        getContext().stop(getSelf());
-                    })
-                    .build();
-        }
     }
 
     /**
@@ -407,7 +401,7 @@ public final class CoordinatedShutdown implements Extension {
     public CompletionStage<Done> run(Reason reason, Optional<String> fromPhase) {
         Objects.requireNonNull(reason, "reason");
         Objects.requireNonNull(fromPhase, "fromPhase");
-        List<String> ordered = orderedPhases();
+        List<String> ordered = this.orderedPhases;
         if (fromPhase.isPresent() && !ordered.contains(fromPhase.get())) {
             throw new IllegalArgumentException("Unknown phase [" + fromPhase.get() + "]");
         }
@@ -448,7 +442,7 @@ public final class CoordinatedShutdown implements Extension {
      */
     public Duration totalTimeout() {
         Duration total = Duration.ZERO;
-        for (String phaseName : tasks.keySet()) {
+        for (String phaseName : registeredPhases.keySet()) {
             Phase phase = phases.get(phaseName);
             if (phase != null && phase.enabled) {
                 total = total.plus(phase.timeout);
@@ -460,9 +454,12 @@ public final class CoordinatedShutdown implements Extension {
     private CompletionStage<Done> runPhase(String name) {
         Phase phase = phases.get(name);
         if (phase == null || !phase.enabled) return CompletableFuture.completedFuture(Done.done());
-        List<TaskDefinition> definitions = tasks.getOrDefault(name, new CopyOnWriteArrayList<>());
+        StrictPhaseDefinition definition = registeredPhases.get(name);
+        if (definition == null || definition.tasks.isEmpty()) {
+            return CompletableFuture.completedFuture(Done.done());
+        }
         List<CompletableFuture<Done>> futures = new ArrayList<>();
-        for (TaskDefinition task : definitions) futures.add(runTask(task, phase.recover));
+        for (TaskDefinition task : definition.tasks) futures.add(runTask(task, phase.recover));
         CompletableFuture<Done> result = CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
                 .thenApply(ignored -> Done.done());
         if (!phase.recover) {
@@ -549,19 +546,24 @@ public final class CoordinatedShutdown implements Extension {
         if (taskName == null || taskName.isEmpty()) throw new IllegalArgumentException("Task name must not be empty");
     }
 
-    private List<String> orderedPhases() {
+    private static List<String> computeOrderedPhases(Map<String, Phase> phases) {
         List<String> result = new ArrayList<>();
-        Set<String> visiting = ConcurrentHashMap.newKeySet();
-        Set<String> visited = ConcurrentHashMap.newKeySet();
-        for (String name : phases.keySet()) visit(name, visiting, visited, result);
-        return result;
+        Set<String> visiting = new HashSet<>();
+        Set<String> visited = new HashSet<>();
+        Set<String> allPhaseNames = new LinkedHashSet<>(phases.keySet());
+        for (Phase phase : phases.values()) {
+            allPhaseNames.addAll(phase.dependsOn);
+        }
+        for (String name : allPhaseNames) visit(name, phases, visiting, visited, result);
+        return Collections.unmodifiableList(result);
     }
 
-    private void visit(String name, Set<String> visiting, Set<String> visited, List<String> result) {
+    private static void visit(String name, Map<String, Phase> phases,
+                              Set<String> visiting, Set<String> visited, List<String> result) {
         if (visited.contains(name)) return;
         if (!visiting.add(name)) throw new IllegalArgumentException("Cycle detected in CoordinatedShutdown phases");
         Phase phase = phases.get(name);
-        if (phase != null) for (String dependency : phase.dependsOn) visit(dependency, visiting, visited, result);
+        if (phase != null) for (String dependency : phase.dependsOn) visit(dependency, phases, visiting, visited, result);
         visiting.remove(name);
         visited.add(name);
         result.add(name);
@@ -600,19 +602,44 @@ public final class CoordinatedShutdown implements Extension {
     private record TaskRunning(CompletableFuture<Done> future) implements TaskState {
     }
 
-    private static final class TaskDefinition implements Cancellable {
+    private record StrictPhaseDefinition(Set<TaskDefinition> tasks) {
+        static final StrictPhaseDefinition EMPTY = new StrictPhaseDefinition(Set.of());
+
+        static StrictPhaseDefinition single(TaskDefinition definition) {
+            return new StrictPhaseDefinition(Collections.unmodifiableSet(new LinkedHashSet<>(List.of(definition))));
+        }
+
+        StrictPhaseDefinition merge(StrictPhaseDefinition other) {
+            LinkedHashSet<TaskDefinition> next = new LinkedHashSet<>();
+            for (TaskDefinition task : tasks) {
+                if (!task.isCancelled()) next.add(task);
+            }
+            for (TaskDefinition task : other.tasks) {
+                if (!task.isCancelled()) next.add(task);
+            }
+            return new StrictPhaseDefinition(Collections.unmodifiableSet(next));
+        }
+    }
+
+    private final class TaskDefinition implements Cancellable {
+        private final String phaseName;
         private final String name;
         private final Supplier<CompletionStage<Done>> task;
         private final AtomicReference<TaskState> state = new AtomicReference<>(TaskPending.INSTANCE);
 
-        private TaskDefinition(String name, Supplier<CompletionStage<Done>> task) {
+        private TaskDefinition(String phaseName, String name, Supplier<CompletionStage<Done>> task) {
+            this.phaseName = phaseName;
             this.name = name;
             this.task = task;
         }
 
         @Override
         public boolean cancel() {
-            return state.compareAndSet(TaskPending.INSTANCE, TaskCancelled.INSTANCE);
+            if (state.compareAndSet(TaskPending.INSTANCE, TaskCancelled.INSTANCE)) {
+                registeredPhases.merge(phaseName, StrictPhaseDefinition.EMPTY, StrictPhaseDefinition::merge);
+                return true;
+            }
+            return false;
         }
 
         @Override

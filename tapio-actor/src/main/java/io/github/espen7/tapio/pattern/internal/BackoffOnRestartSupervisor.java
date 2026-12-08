@@ -44,6 +44,9 @@ public final class BackoffOnRestartSupervisor extends AbstractBackoffSupervisor 
                 strategy.maxNrOfRetries(), strategy.withinTimeRange(),
                 ex -> {
                     SupervisorStrategy.Directive fallback = defaultDecider.apply(ex);
+                    if (fallback == null) {
+                        fallback = SupervisorStrategy.Directive.Escalate;
+                    }
                     SupervisorStrategy.Directive directive = strategy.decider().apply(ex);
                     if (directive == null) {
                         directive = fallback;

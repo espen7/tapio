@@ -15,13 +15,13 @@ package io.github.espen7.tapio.dispatch;
 
 import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSystem;
-import io.github.espen7.tapio.util.StablePriorityBlockingQueue;
 
 import java.util.Comparator;
-import java.util.Objects;
+import java.util.Queue;
+import java.util.concurrent.PriorityBlockingQueue;
 
 /**
- * 基于 {@link StablePriorityBlockingQueue} 的无界优先级邮箱基类（同优先级保持 FIFO）。
+ * 基于 {@link PriorityBlockingQueue} 的无界优先级邮箱基类。
  */
 public class UnboundedPriorityMailbox implements MailboxType,
         ProducesMessageQueue<UnboundedPriorityMailbox.MessageQueue> {
@@ -35,10 +35,7 @@ public class UnboundedPriorityMailbox implements MailboxType,
      * @param initialCapacity 初始队列容量
      */
     public UnboundedPriorityMailbox(Comparator<Envelope> cmp, int initialCapacity) {
-        if (initialCapacity < 1) {
-            throw new IllegalArgumentException("initialCapacity must be >= 1");
-        }
-        this.cmp = Objects.requireNonNull(cmp, "cmp must not be null");
+        this.cmp = cmp;
         this.initialCapacity = initialCapacity;
     }
 
@@ -51,14 +48,24 @@ public class UnboundedPriorityMailbox implements MailboxType,
         this(cmp, 11);
     }
 
+    /** @return 优先级比较器 */
+    public Comparator<Envelope> cmp() {
+        return cmp;
+    }
+
+    /** @return 初始容量 */
+    public int initialCapacity() {
+        return initialCapacity;
+    }
+
     @Override
-    public io.github.espen7.tapio.dispatch.MessageQueue create(ActorRef owner, ActorSystem system) {
+    public final io.github.espen7.tapio.dispatch.MessageQueue create(ActorRef owner, ActorSystem system) {
         return new MessageQueue(initialCapacity, cmp);
     }
 
-    /** 基于 {@link StablePriorityBlockingQueue} 的无界优先级消息队列。 */
-    public static final class MessageQueue extends StablePriorityBlockingQueue<Envelope>
-            implements UnboundedMessageQueueSemantics, io.github.espen7.tapio.dispatch.MessageQueue {
+    /** 基于 {@link PriorityBlockingQueue} 的无界优先级消息队列。 */
+    public static class MessageQueue extends PriorityBlockingQueue<Envelope>
+            implements UnboundedQueueBasedMessageQueue {
         /**
          * 创建无界优先级消息队列。
          *
@@ -70,31 +77,8 @@ public class UnboundedPriorityMailbox implements MailboxType,
         }
 
         @Override
-        public void enqueue(ActorRef receiver, Envelope handle) {
-            add(handle);
-        }
-
-        @Override
-        public Envelope dequeue() {
-            return poll();
-        }
-
-        @Override
-        public int numberOfMessages() {
-            return size();
-        }
-
-        @Override
-        public boolean hasMessages() {
-            return !isEmpty();
-        }
-
-        @Override
-        public void cleanUp(ActorRef owner, io.github.espen7.tapio.dispatch.MessageQueue deadLetters) {
-            Envelope envelope;
-            while ((envelope = dequeue()) != null) {
-                deadLetters.enqueue(owner, envelope);
-            }
+        public final Queue<Envelope> queue() {
+            return this;
         }
     }
 }

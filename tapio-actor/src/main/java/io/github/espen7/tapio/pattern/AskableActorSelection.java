@@ -32,11 +32,11 @@ public final class AskableActorSelection {
     }
 
     CompletionStage<Object> internalAsk(Object message, Duration timeout, ActorRef sender) {
-        if (timeout.isZero() || timeout.isNegative()) {
-            return CompletableFuture.failedStage(AskableActorRef.negativeTimeoutException(selection, message, sender));
-        }
         if (!(selection.anchor() instanceof InternalActorRef anchor)) {
             return CompletableFuture.failedStage(AskableActorRef.unsupportedRecipientType(selection, message, sender));
+        }
+        if (timeout.isZero() || timeout.isNegative()) {
+            return CompletableFuture.failedStage(AskableActorRef.negativeTimeoutException(selection, message, sender));
         }
         String prefix = URLEncoder.encode(selection.pathString().replace('/', '_'), StandardCharsets.UTF_8);
         return PromiseActorRef.apply(anchor.provider(), timeout, selection, message.getClass().getName(), prefix, sender)

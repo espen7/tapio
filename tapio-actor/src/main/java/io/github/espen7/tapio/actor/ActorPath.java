@@ -220,10 +220,11 @@ public sealed interface ActorPath extends Comparable<ActorPath>, Serializable pe
         if (pos == PathValidation.EMPTY_PATH_CODE) {
             throw new InvalidActorNameException("Actor path element must not be empty" + fullPathMsg);
         }
-        throw new InvalidActorNameException("Invalid actor path element [" + element + "], illegal character ["
-                + element.charAt(pos) + "] at position: " + pos + ". Actor paths MUST: not start with `$`, "
+        throw new InvalidActorNameException("Invalid actor path element [" + element + "]" + fullPathMsg
+                + ", illegal character [" + element.charAt(pos) + "] at position: " + pos
+                + ". Actor paths MUST: not start with `$`, "
                 + "include only ASCII letters and can only contain these special characters: "
-                + PathValidation.VALID_SYMBOLS + "." + fullPathMsg);
+                + PathValidation.VALID_SYMBOLS + ".");
     }
 
     private static int findInvalidPathElementCharPosition(String s) {

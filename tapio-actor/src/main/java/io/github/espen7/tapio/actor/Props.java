@@ -206,7 +206,7 @@ public final class Props implements Serializable {
      * @return 合并部署配置后的新 Props
      */
     public Props withDeploy(Deploy d) {
-        return new Props(d, clazz, creator);
+        return new Props(d.withFallback(deploy), clazz, creator);
     }
 
     /**

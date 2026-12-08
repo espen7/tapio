@@ -83,7 +83,7 @@ public abstract class AbstractBackoffSupervisor extends AbstractLoggingActor {
                     if (reset instanceof BackoffReset.ManualReset) {
                         restartCount = 0;
                     } else {
-                        unhandled(msg);
+                        unhandled(reset);
                     }
                 })
                 .match(BackoffSupervisor.ResetRestartCount.class, msg -> {

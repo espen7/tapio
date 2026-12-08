@@ -27,7 +27,6 @@ public final class LoggingReceive implements PartialFunction<Object, Void> {
     private final PartialFunction<Object, Void> receive;
     private final ActorContext context;
     private final String label;
-    private final LoggingAdapter log;
 
     /**
      * 使用默认日志标签创建 {@link LoggingReceive}。
@@ -50,9 +49,6 @@ public final class LoggingReceive implements PartialFunction<Object, Void> {
         this.receive = Objects.requireNonNull(receive, "receive must not be null");
         this.context = Objects.requireNonNull(context, "context must not be null");
         this.label = label;
-        Class<?> sourceClass = context instanceof io.github.espen7.tapio.actor.ActorCell cell && cell.actor() != null
-                ? cell.actor().getClass() : context.getClass();
-        this.log = Logging.getLogger(context.system(), context.self().path().toString(), sourceClass);
     }
 
     /**
@@ -75,13 +71,13 @@ public final class LoggingReceive implements PartialFunction<Object, Void> {
     @Override
     public boolean isDefinedAt(Object message) {
         boolean handled = receive.isDefinedAt(message);
-        LogEvent.Level currentLevel = context.system().eventStream().logLevel();
-        if (currentLevel != LogEvent.Level.OFF && LogEvent.Level.DEBUG.ordinal() >= currentLevel.ordinal()) {
-            log.debug("received {} message {} from {}{}",
-                    handled ? "handled" : "unhandled",
-                    message,
-                    context.sender(),
-                    label == null ? "" : " in state " + label);
+        EventStream eventStream = context.system().eventStream();
+        if (eventStream.isEnabled(LogEvent.Level.DEBUG)) {
+            Class<?> sourceClass = context instanceof io.github.espen7.tapio.actor.ActorCell cell && cell.actor() != null
+                    ? cell.actor().getClass() : context.getClass();
+            String text = "received " + (handled ? "handled" : "unhandled") + " message " + message
+                    + " from " + context.sender() + (label == null ? "" : " in state " + label);
+            eventStream.publish(new Debug(context.self().path().toString(), sourceClass, text));
         }
         return handled;
     }

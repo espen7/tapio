@@ -15,6 +15,7 @@ package io.github.espen7.tapio.dispatch;
 
 import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
+import com.typesafe.config.ConfigValueType;
 import io.github.espen7.tapio.ConfigurationException;
 import io.github.espen7.tapio.annotation.DoNotInherit;
 import io.github.espen7.tapio.annotation.InternalApi;
@@ -38,6 +39,32 @@ public class Dispatchers {
     @InternalApi
     public static final String InternalDispatcherId = ConfigKeys.ACTOR_INTERNAL_DISPATCHER;
     private static final int MaxDispatcherAliasDepth = 20;
+
+    /**
+     * INTERNAL API：按别名链解析 dispatcher 配置，未找到或类型非法时返回空配置。
+     */
+    @InternalApi
+    static Config getConfig(Config config, String id) {
+        return getConfig(config, id, 0);
+    }
+
+    @InternalApi
+    static Config getConfig(Config config, String id, int depth) {
+        if (depth > MaxDispatcherAliasDepth) {
+            return ConfigFactory.empty("Didn't find dispatcher config after " + MaxDispatcherAliasDepth + " aliases");
+        }
+        if (config.hasPath(id)) {
+            ConfigValueType valueType = config.getValue(id).valueType();
+            if (valueType == ConfigValueType.STRING) {
+                return getConfig(config, config.getString(id), depth + 1);
+            }
+            if (valueType == ConfigValueType.OBJECT) {
+                return config.getConfig(id);
+            }
+            return ConfigFactory.empty("Expected either config or alias at [" + id + "] but found [" + valueType + "]");
+        }
+        return ConfigFactory.empty("Dispatcher [" + id + "] not configured");
+    }
 
     private final ActorSystem.Settings settings;
     private final DispatcherPrerequisites prerequisites;

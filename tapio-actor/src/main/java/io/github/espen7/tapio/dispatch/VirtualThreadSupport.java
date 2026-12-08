@@ -54,7 +54,9 @@ public final class VirtualThreadSupport {
      * @return ExecutorService 实例
      */
     public static ExecutorService newThreadPerTaskExecutor(ThreadFactory threadFactory) {
-        Objects.requireNonNull(threadFactory, "threadFactory should not be null.");
+        if (threadFactory == null) {
+            throw new IllegalArgumentException("threadFactory should not be null.");
+        }
         return Executors.newThreadPerTaskExecutor(threadFactory);
     }
 
@@ -66,7 +68,9 @@ public final class VirtualThreadSupport {
      * @return 已启动的虚拟线程
      */
     public static Thread startVirtualThread(String prefix, Runnable runnable) {
-        Objects.requireNonNull(runnable, "runnable should not be null.");
+        if (runnable == null) {
+            throw new IllegalArgumentException("runnable should not be null.");
+        }
         Thread thread = newVirtualThreadFactory(prefix, -1).newThread(runnable);
         thread.start();
         return thread;
@@ -102,13 +106,14 @@ public final class VirtualThreadSupport {
         if (start <= -1) {
             builder = builder.name(prefix + "-virtual-thread");
         } else {
-            builder = builder.name(prefix + "-virtual-thread-", start);
+            builder = builder.name(prefix + "-virtual-thread-", 0L);
         }
         if (executor != null) {
             VarHandle schedulerHandle = SCHEDULER_HANDLES.get(builder.getClass());
-            if (schedulerHandle != null) {
-                schedulerHandle.set(builder, executor);
+            if (schedulerHandle == null) {
+                throw new UnsupportedOperationException("Failed to create virtual thread factory");
             }
+            schedulerHandle.set(builder, executor);
         }
         return builder.factory();
     }

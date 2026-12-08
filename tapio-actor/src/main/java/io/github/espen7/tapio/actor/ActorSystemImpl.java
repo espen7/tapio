@@ -157,6 +157,7 @@ public class ActorSystemImpl extends ExtendedActorSystem {
     @io.github.espen7.tapio.annotation.InternalApi
     public ActorSystemImpl start() {
         try {
+            registerOnTermination(this::stopScheduler);
             provider.init(this);
             if (settings.LogDeadLetters > 0) {
                 this.logDeadLetterListener = systemActorOf(Props.create(DeadLetterListener.class), "deadLetterListener");
@@ -628,20 +629,20 @@ public class ActorSystemImpl extends ExtendedActorSystem {
             }
             CompletableFuture<Terminated> next = new CompletableFuture<>();
             if (terminationCallbacksRef.compareAndSet(current, next)) {
-                next.whenComplete((terminated, error) -> {
+                next.whenCompleteAsync((terminated, error) -> {
                     try {
                         code.run();
                     } finally {
                         if (error != null) current.completeExceptionally(error);
                         else current.complete(terminated);
                     }
-                });
+                }, dispatcher);
                 return;
             }
         }
     }
 
-    private void finishTermination(Terminated terminated, Throwable failure) {
+    private void stopScheduler() {
         if (scheduler instanceof java.io.Closeable closeable) {
             try {
                 closeable.close();
@@ -649,6 +650,9 @@ public class ActorSystemImpl extends ExtendedActorSystem {
                 log.error(error, "Error during actor system termination");
             }
         }
+    }
+
+    private void finishTermination(Terminated terminated, Throwable failure) {
         CompletableFuture<Terminated> head = terminationCallbacksRef.getAndSet(null);
         if (head != null) {
             if (failure == null) head.complete(terminated);

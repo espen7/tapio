@@ -22,7 +22,7 @@ import io.github.espen7.tapio.annotation.InternalApi;
 public final class Nobody extends MinimalActorRef {
     public static final Nobody INSTANCE = new Nobody();
     private static final ActorPath PATH =
-            new RootActorPath(new Address(ActorPath.Scheme, "all-systems")).child("Nobody");
+            new RootActorPath(new Address(ActorPath.Scheme, "all-systems"), "/Nobody");
 
     private Nobody() {
     }

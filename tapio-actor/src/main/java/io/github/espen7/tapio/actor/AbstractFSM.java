@@ -140,7 +140,11 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
      */
     protected final void when(S stateName, Duration stateTimeout, FSMStateFunctionBuilder<S, D> builder) {
         Objects.requireNonNull(builder, "builder must not be null");
-        stateTimeouts.put(stateName, stateTimeout);
+        if (stateTimeout != null) {
+            stateTimeouts.put(stateName, stateTimeout);
+        } else {
+            stateTimeouts.putIfAbsent(stateName, null);
+        }
         PartialFunction<FSM.Event<D>, FSM.State<S, D>> fn = builder.build();
         stateFunctions.merge(stateName, fn, PartialFunction::orElse);
     }
@@ -377,10 +381,10 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
     }
 
     private void applyState(FSM.State<S, D> next) {
-        for (int i = next.replies().size() - 1; i >= 0; i--) {
-            getSender().tell(next.replies().get(i), getSelf());
-        }
         if (next.stopReason() != null) {
+            for (int i = next.replies().size() - 1; i >= 0; i--) {
+                getSender().tell(next.replies().get(i), getSelf());
+            }
             terminate(next);
             getContext().stop(getSelf());
         } else {
@@ -394,6 +398,9 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
                     new FSM.Failure("Next state " + next.stateName() + " does not exist")));
             getContext().stop(getSelf());
             return;
+        }
+        for (int i = next.replies().size() - 1; i >= 0; i--) {
+            getSender().tell(next.replies().get(i), getSelf());
         }
         cancelTimeout();
         S oldStateName = currentState.stateName();
@@ -432,6 +439,10 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
 
     private void terminate(FSM.State<S, D> next) {
         cancelTimeout();
+        for (NamedTimer timer : timers.values()) {
+            timer.cancel();
+        }
+        timers.clear();
         if (currentState.stopReason() == null) {
             logTermination(next.stopReason());
             currentState = next;

@@ -31,7 +31,7 @@ public record Address(String protocol, String system, String host, Integer port)
             .comparing(Address::protocol)
             .thenComparing(Address::system)
             .thenComparing(a -> a.host() == null ? "" : a.host())
-            .thenComparingInt(a -> a.port() == null ? -1 : a.port());
+            .thenComparingInt(a -> a.port() == null ? 0 : a.port());
     /**
      * 创建局部地址。
      *

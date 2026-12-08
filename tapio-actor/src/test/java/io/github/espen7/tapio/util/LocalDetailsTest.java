@@ -27,7 +27,7 @@ import io.github.espen7.tapio.dispatch.MessageDispatcher;
 import io.github.espen7.tapio.dispatch.MessageQueue;
 import io.github.espen7.tapio.dispatch.PriorityGenerator;
 import io.github.espen7.tapio.dispatch.SingleConsumerOnlyUnboundedMailbox;
-import io.github.espen7.tapio.dispatch.UnboundedPriorityMailbox;
+import io.github.espen7.tapio.dispatch.UnboundedStablePriorityMailbox;
 import io.github.espen7.tapio.pattern.Patterns;
 import io.github.espen7.tapio.pattern.RetrySupport;
 import org.junit.jupiter.api.Test;
@@ -90,7 +90,7 @@ class LocalDetailsTest {
         assertEquals("id-19", ids1.getLast());
 
         try (ActorSystem system = ActorSystem.create("stable-prio-mb")) {
-            MessageQueue mq = new UnboundedPriorityMailbox(
+            MessageQueue mq = new UnboundedStablePriorityMailbox(
                     PriorityGenerator.create(m -> 1)).create(ActorRef.noSender, system);
             mq.enqueue(ActorRef.noSender, new Envelope("a", ActorRef.noSender));
             mq.enqueue(ActorRef.noSender, new Envelope("b", ActorRef.noSender));

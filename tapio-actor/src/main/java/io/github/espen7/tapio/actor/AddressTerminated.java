@@ -20,5 +20,6 @@ import io.github.espen7.tapio.annotation.InternalApi;
  * @param address 已终止的远端节点地址
  */
 @InternalApi
-public record AddressTerminated(Address address) implements AutoReceivedMessage, PossiblyHarmful {
+public record AddressTerminated(Address address)
+        implements AutoReceivedMessage, PossiblyHarmful, DeadLetterSuppression {
 }

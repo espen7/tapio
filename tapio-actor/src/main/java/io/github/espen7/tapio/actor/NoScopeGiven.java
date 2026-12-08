@@ -17,7 +17,7 @@ import java.io.Serial;
 /**
  * 未指定部署作用域时的默认回退哨兵。
  */
-public final class NoScopeGiven extends LocalScope {
+public final class NoScopeGiven implements Scope {
     @Serial
     private static final long serialVersionUID = 1L;
 

@@ -59,10 +59,6 @@ public class CircuitBreaker {
     private final AtomicReference<Duration> currentResetTimeout;
     private final AtomicReference<State> currentState = new AtomicReference<>();
 
-    private final CopyOnWriteArrayList<Runnable> onOpenListeners = new CopyOnWriteArrayList<>();
-    private final CopyOnWriteArrayList<Runnable> onHalfOpenListeners = new CopyOnWriteArrayList<>();
-    private final CopyOnWriteArrayList<Runnable> onCloseListeners = new CopyOnWriteArrayList<>();
-
     /** Closed 状态单例。 */
     private final ClosedState closedState = new ClosedState();
     /** Open 状态单例。 */
@@ -121,29 +117,25 @@ public class CircuitBreaker {
     }
 
     private CircuitBreaker copyWith(Duration nextMaxResetTimeout, double nextBackoffFactor, double nextRandomFactor) {
-        CircuitBreaker copy = new CircuitBreaker(scheduler, maxFailures, callTimeout, resetTimeout,
+        return new CircuitBreaker(scheduler, maxFailures, callTimeout, resetTimeout,
                 nextMaxResetTimeout, nextBackoffFactor, nextRandomFactor, executor);
-        copy.onOpenListeners.addAll(onOpenListeners);
-        copy.onHalfOpenListeners.addAll(onHalfOpenListeners);
-        copy.onCloseListeners.addAll(onCloseListeners);
-        return copy;
     }
 
     /** 注册进入 {@code Open} 状态时的回调。 */
     public CircuitBreaker onOpen(Runnable callback) {
-        onOpenListeners.add(Objects.requireNonNull(callback));
+        openState.addListener(Objects.requireNonNull(callback));
         return this;
     }
 
     /** 注册进入 {@code HalfOpen} 状态时的回调。 */
     public CircuitBreaker onHalfOpen(Runnable callback) {
-        onHalfOpenListeners.add(Objects.requireNonNull(callback));
+        halfOpenState.addListener(Objects.requireNonNull(callback));
         return this;
     }
 
     /** 注册回到 {@code Closed} 状态时的回调。 */
     public CircuitBreaker onClose(Runnable callback) {
-        onCloseListeners.add(Objects.requireNonNull(callback));
+        closedState.addListener(Objects.requireNonNull(callback));
         return this;
     }
 
@@ -164,7 +156,7 @@ public class CircuitBreaker {
 
     /** 返回当前连续失败计数。 */
     public long currentFailureCount() {
-        return currentState.get() instanceof ClosedState closed ? closed.get() : 0L;
+        return closedState.get();
     }
 
     /** 手动记录一次成功。 */
@@ -228,7 +220,11 @@ public class CircuitBreaker {
             stage = body.get();
         } catch (Throwable error) {
             if (!NonFatal.apply(error)) throw error;
-            originState.callFails();
+            if (callTimeout.isZero() || Boolean.TRUE.equals(defineFailure.apply(null, error))) {
+                originState.callFails();
+            } else {
+                originState.callSucceeds();
+            }
             return CompletableFuture.failedFuture(error);
         }
         if (callTimeout.isZero()) {
@@ -262,18 +258,20 @@ public class CircuitBreaker {
 
     private <T> T executeSync(State originState, Callable<T> body) throws Exception {
         long startNanos = callTimeout.isZero() ? 0L : System.nanoTime();
+        boolean callTimeoutExceeded = false;
         try {
             T result = body.call();
             if (!callTimeout.isZero() && System.nanoTime() - startNanos >= callTimeout.toNanos()) {
+                callTimeoutExceeded = true;
                 originState.callFails();
                 throw new TimeoutException("Call exceeded callTimeout of " + callTimeout);
             }
             originState.callSucceeds();
             return result;
-        } catch (TimeoutException timeoutException) {
-            throw timeoutException;
         } catch (Throwable error) {
-            originState.callFails();
+            if (!callTimeoutExceeded && NonFatal.apply(error)) {
+                originState.callFails();
+            }
             if (error instanceof Exception ex) throw ex;
             if (error instanceof Error fatal) throw fatal;
             throw new RuntimeException(error);
@@ -321,7 +319,6 @@ public class CircuitBreaker {
         public void enter() {
             _enter();
             notifyListeners(listeners);
-            notifyListeners(onCloseListeners);
         }
 
         void _enter() {
@@ -353,7 +350,6 @@ public class CircuitBreaker {
         public void enter() {
             _enter();
             notifyListeners(listeners);
-            notifyListeners(onOpenListeners);
         }
 
         void _enter() {
@@ -392,7 +388,6 @@ public class CircuitBreaker {
         public void enter() {
             _enter();
             notifyListeners(listeners);
-            notifyListeners(onHalfOpenListeners);
         }
 
         void _enter() {

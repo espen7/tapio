@@ -102,7 +102,9 @@ public final class ActorSelection implements Serializable {
 
     /** @return 带锚点地址的选择文本，用于重建选择 */
     public String toSerializationFormat() {
-        String anchorPath = anchor.path().toString();
+        String anchorPath = anchor instanceof ActorRefWithCell withCell
+                ? anchor.path().toStringWithAddress(withCell.provider().getDefaultAddress())
+                : anchor.path().toString();
         if (path.isEmpty()) return anchorPath;
         return anchorPath.endsWith("/") ? anchorPath + pathString().substring(1) : anchorPath + pathString();
     }
@@ -173,8 +175,15 @@ public final class ActorSelection implements Serializable {
                 }
                 return;
             }
-            ref = element == SelectParent.INSTANCE ? withCell.getParent()
-                    : withCell.getSingleChild(((SelectChildName) element).name());
+            if (element == SelectParent.INSTANCE) {
+                ref = withCell.getParent();
+                if (last) {
+                    ref.tell(selection.message(), sender);
+                    return;
+                }
+                continue;
+            }
+            ref = withCell.getSingleChild(((SelectChildName) element).name());
             if (ref == null || ref == Nobody.INSTANCE) {
                 deliverToEmptyRef(anchor, withCell, sender, selection);
                 return;

@@ -13,7 +13,6 @@
  */
 package io.github.espen7.tapio.actor;
 
-import io.github.espen7.tapio.actor.dungeon.TimerSchedulerImpl;
 import io.github.espen7.tapio.dispatch.Envelope;
 import io.github.espen7.tapio.japi.pf.PartialFunction;
 

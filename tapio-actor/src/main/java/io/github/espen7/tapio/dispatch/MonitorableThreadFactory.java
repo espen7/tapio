@@ -13,10 +13,15 @@
  */
 package io.github.espen7.tapio.dispatch;
 
+import io.github.espen7.tapio.actor.ActorCell;
+
+import java.util.Optional;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /** 为普通线程和 ForkJoin worker 设置统一名称、daemon、上下文类加载器与异常处理器。 */
 public final class MonitorableThreadFactory implements ThreadFactory, ForkJoinPool.ForkJoinWorkerThreadFactory {
@@ -75,7 +80,7 @@ public final class MonitorableThreadFactory implements ThreadFactory, ForkJoinPo
 
     @Override
     public ForkJoinWorkerThread newThread(ForkJoinPool pool) {
-        return wire(new MonitorableForkJoinWorkerThread(pool));
+        return wire(new TapioForkJoinWorkerThread(pool));
     }
 
     @Override
@@ -91,9 +96,41 @@ public final class MonitorableThreadFactory implements ThreadFactory, ForkJoinPo
         return thread;
     }
 
-    private static final class MonitorableForkJoinWorkerThread extends ForkJoinWorkerThread {
-        private MonitorableForkJoinWorkerThread(ForkJoinPool pool) {
+    private static final class TapioManagedBlocker<T> extends AtomicReference<Optional<T>>
+            implements ForkJoinPool.ManagedBlocker {
+        private final Supplier<T> thunk;
+
+        private TapioManagedBlocker(Supplier<T> thunk) {
+            super(Optional.empty());
+            this.thunk = thunk;
+        }
+
+        @Override
+        public boolean block() {
+            set(Optional.ofNullable(thunk.get()));
+            return true;
+        }
+
+        @Override
+        public boolean isReleasable() {
+            return get().isPresent();
+        }
+    }
+
+    static class TapioForkJoinWorkerThread extends ForkJoinWorkerThread implements BlockContext {
+        TapioForkJoinWorkerThread(ForkJoinPool pool) {
             super(pool);
+        }
+
+        @Override
+        public final <T> T blockOn(Supplier<T> thunk, CanAwait permission) {
+            TapioManagedBlocker<T> blocker = new TapioManagedBlocker<>(thunk);
+            try {
+                ForkJoinPool.managedBlock(blocker);
+            } catch (InterruptedException error) {
+                ActorCell.throwUnchecked(error);
+            }
+            return blocker.get().orElse(null);
         }
     }
 }

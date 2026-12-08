@@ -11,13 +11,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.github.espen7.tapio.actor.dungeon;
+package io.github.espen7.tapio.actor;
 
-import io.github.espen7.tapio.actor.ActorContext;
-import io.github.espen7.tapio.actor.Cancellable;
-import io.github.espen7.tapio.actor.NoSerializationVerificationNeeded;
-import io.github.espen7.tapio.actor.NotInfluenceReceiveTimeout;
-import io.github.espen7.tapio.actor.TimerScheduler;
 import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.event.Logging;
 import io.github.espen7.tapio.event.LoggingAdapter;
@@ -95,7 +90,7 @@ public final class TimerSchedulerImpl extends TimerScheduler {
      */
     public TimerSchedulerImpl(ActorContext ctx) {
         this.ctx = ctx;
-        this.log = Logging.getLogger(ctx.system(), ctx.self().path().toString(), TimerScheduler.class);
+        this.log = Logging.getLogger(ctx.system(), TimerScheduler.class.getName(), TimerScheduler.class);
     }
 
     private int nextTimerGen() {
@@ -140,13 +135,14 @@ public final class TimerSchedulerImpl extends TimerScheduler {
 
         Cancellable task = switch (mode) {
             case SingleMode ignored ->
-                    ctx.system().scheduler().scheduleOnce(timeout, ctx.self(), timerMsg, ctx.dispatcher(), ctx.self());
+                    ctx.system().scheduler().scheduleOnce(
+                            timeout, ctx.self(), timerMsg, ctx.dispatcher(), ActorRef.noSender);
             case FixedDelayMode fixedDelay ->
                     ctx.system().scheduler().scheduleWithFixedDelay(
-                            fixedDelay.initialDelay(), timeout, ctx.self(), timerMsg, ctx.dispatcher(), ctx.self());
+                            fixedDelay.initialDelay(), timeout, ctx.self(), timerMsg, ctx.dispatcher(), ActorRef.noSender);
             case FixedRateMode fixedRate ->
                     ctx.system().scheduler().scheduleAtFixedRate(
-                            fixedRate.initialDelay(), timeout, ctx.self(), timerMsg, ctx.dispatcher(), ctx.self());
+                            fixedRate.initialDelay(), timeout, ctx.self(), timerMsg, ctx.dispatcher(), ActorRef.noSender);
         };
         timers.put(key, new Timer(key, msg, mode.repeat(), nextGen, task));
     }

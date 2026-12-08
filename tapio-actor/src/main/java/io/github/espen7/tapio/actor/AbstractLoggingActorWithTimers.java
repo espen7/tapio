@@ -34,13 +34,4 @@ public abstract class AbstractLoggingActorWithTimers extends AbstractActorWithTi
         }
         return log;
     }
-
-    /**
-     * Java API：返回绑定此 Actor 的 {@link LoggingAdapter}。
-     *
-     * @return LoggingAdapter 实例
-     */
-    public LoggingAdapter getLog() {
-        return log();
-    }
 }
