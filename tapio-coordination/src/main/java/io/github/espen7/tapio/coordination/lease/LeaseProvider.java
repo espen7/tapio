@@ -75,10 +75,8 @@ public final class LeaseProvider implements Extension {
                 .withFallback(system.settings().config().getConfig("tapio.coordination.lease"));
         LeaseSettings settings = LeaseSettings.create(leaseConfig, leaseName, ownerName);
         String fqcn = settings.leaseConfig().getString("lease-class");
-        if (fqcn == null || fqcn.isBlank()) {
-            throw new LeaseException(
-                    "Invalid lease configuration for leaseName [" + leaseName + "], configPath ["
-                            + configPath + "]: lease-class must not be empty");
+        if (fqcn == null || fqcn.isEmpty()) {
+            throw new IllegalArgumentException("requirement failed: lease-class must not be empty");
         }
         try {
             return system.dynamicAccess().createInstanceFor(
@@ -87,7 +85,7 @@ public final class LeaseProvider implements Extension {
                     List.of(
                             Map.entry(LeaseSettings.class, settings),
                             Map.entry(ExtendedActorSystem.class, system)));
-        } catch (Throwable first) {
+        } catch (NoSuchMethodException ignored) {
             try {
                 return system.dynamicAccess().createInstanceFor(
                         fqcn,
@@ -99,11 +97,17 @@ public final class LeaseProvider implements Extension {
                                 + "The class must extend Lease and have constructor with LeaseSettings "
                                 + "and optionally ExtendedActorSystem parameter.",
                         leaseName, configPath, fqcn);
-                if (second instanceof RuntimeException re) {
-                    throw re;
-                }
-                throw new LeaseException("Failed to instantiate lease [" + fqcn + "]", second);
+                io.github.espen7.tapio.actor.ActorCell.throwUnchecked(second);
+                return null;
             }
+        } catch (Throwable first) {
+            log.error(first,
+                    "Invalid lease configuration for leaseName [{}], configPath [{}] lease-class [{}]. "
+                            + "The class must extend Lease and have constructor with LeaseSettings "
+                            + "and optionally ExtendedActorSystem parameter.",
+                    leaseName, configPath, fqcn);
+            io.github.espen7.tapio.actor.ActorCell.throwUnchecked(first);
+            return null;
         }
     }
 }

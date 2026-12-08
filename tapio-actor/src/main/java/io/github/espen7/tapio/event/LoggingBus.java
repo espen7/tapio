@@ -36,7 +36,6 @@ import java.util.concurrent.locks.ReentrantLock;
 
 /** Actor 事件总线的日志级别、启动和关闭流程。 */
 public abstract class LoggingBus implements ActorEventBus<Object, Class<?>> {
-    private final LogExt logExt = new LogExt();
     private final ReentrantLock guard = new ReentrantLock();
     private List<ActorRef> loggers = List.of();
     private volatile LogEvent.Level _logLevel = LogEvent.Level.OFF;
@@ -146,9 +145,11 @@ public abstract class LoggingBus implements ActorEventBus<Object, Class<?>> {
             List<Class<? extends Actor>> loggerClasses = new ArrayList<>();
             for (String loggerName : loggerNames) {
                 try {
-                    loggerClasses.add(Class.forName(loggerName, false, system.settings().classLoader())
-                            .asSubclass(Actor.class));
-                } catch (ReflectiveOperationException | ClassCastException error) {
+                    loggerClasses.add(system.dynamicAccess().getClassFor(loggerName, Actor.class));
+                } catch (Throwable error) {
+                    if (!NonFatal.apply(error)) {
+                        throw error;
+                    }
                     throw new ConfigurationException("Logger specified in config can't be loaded [" + loggerName
                             + "] due to [" + error + "]", error);
                 }
@@ -240,7 +241,7 @@ public abstract class LoggingBus implements ActorEventBus<Object, Class<?>> {
 
     private ActorRef addLogger(ActorSystemImpl system, Class<? extends Actor> clazz, LogEvent.Level level,
                                String logName) throws InterruptedException {
-        String name = "log" + logExt.id() + "-" + Logging.simpleName(clazz);
+        String name = "log" + LogExt.get(system).id() + "-" + Logging.simpleName(clazz);
         ActorRef actor = system.systemActorOf(Props.create(clazz).withDispatcher(system.settings().LoggersDispatcher), name);
         try {
             Object response;

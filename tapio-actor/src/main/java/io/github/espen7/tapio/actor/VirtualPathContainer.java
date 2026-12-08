@@ -87,7 +87,7 @@ public class VirtualPathContainer extends MinimalActorRef {
             for (SelectionPathElement element : selection.elements()) {
                 emptyPath = emptyPath.child(element.toString());
             }
-            new EmptyLocalActorRef(provider, emptyPath, provider.systemGuardian().system().eventStream())
+            new EmptyLocalActorRef(provider, emptyPath, provider.systemGuardian().underlying().systemImpl().eventStream())
                     .tell(selection.message(), sender);
         }
     }

@@ -13,7 +13,12 @@
  */
 package io.github.espen7.tapio.event;
 
-/** 带结构化 marker 的日志事件。 */
+import io.github.espen7.tapio.annotation.InternalApi;
+
+/**
+ * INTERNAL API：带结构化 marker 的日志事件。
+ */
+@InternalApi
 public interface LogEventWithMarker {
     /**
      * 返回日志 marker。

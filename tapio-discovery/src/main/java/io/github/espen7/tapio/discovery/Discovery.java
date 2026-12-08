@@ -82,45 +82,44 @@ public final class Discovery implements Extension {
     @InternalApi
     private ServiceDiscovery createServiceDiscovery(String method) {
         Config config = system.settings().config();
-        String className = resolveClassName(config, method);
+        String discoveryPath = "tapio.discovery." + method + ".class";
+        if (!config.hasPath(discoveryPath)) {
+            throw new IllegalArgumentException(
+                    "Invalid discovery method [" + method + "]: missing config path [" + discoveryPath + "]");
+        }
+        String className = config.getString(discoveryPath);
         try {
             return system.dynamicAccess().createInstanceFor(
                     className,
                     ServiceDiscovery.class,
                     List.of(Map.entry(ExtendedActorSystem.class, system)));
-        } catch (Throwable first) {
+        } catch (ClassNotFoundException | NoSuchMethodException first) {
             try {
                 return system.dynamicAccess().createInstanceFor(
                         className,
                         ServiceDiscovery.class,
                         List.of(Map.entry(ActorSystem.class, system)));
-            } catch (Throwable second) {
+            } catch (ClassNotFoundException | NoSuchMethodException second) {
                 try {
                     return system.dynamicAccess().createInstanceFor(
                             className,
                             ServiceDiscovery.class,
                             List.of());
-                } catch (Throwable third) {
-                    if (third instanceof RuntimeException re) {
-                        throw re;
-                    }
-                    throw new IllegalStateException(
-                            "Failed to instantiate ServiceDiscovery [" + className + "] for method [" + method + "]",
+                } catch (ClassNotFoundException | NoSuchMethodException third) {
+                    throw new IllegalArgumentException(
+                            "Illegal dynamic access to ServiceDiscovery [" + className + "] for method [" + method + "]",
                             third);
+                } catch (Throwable error) {
+                    io.github.espen7.tapio.actor.ActorCell.throwUnchecked(error);
+                    return null;
                 }
+            } catch (Throwable error) {
+                io.github.espen7.tapio.actor.ActorCell.throwUnchecked(error);
+                return null;
             }
+        } catch (Throwable error) {
+            io.github.espen7.tapio.actor.ActorCell.throwUnchecked(error);
+            return null;
         }
-    }
-
-    private static String resolveClassName(Config config, String method) {
-        String discoveryPath = "tapio.discovery." + method + ".class";
-        if (config.hasPath(discoveryPath)) {
-            return config.getString(discoveryPath);
-        }
-        String rootPath = method + ".class";
-        if (config.hasPath(rootPath)) {
-            return config.getString(rootPath);
-        }
-        return method;
     }
 }

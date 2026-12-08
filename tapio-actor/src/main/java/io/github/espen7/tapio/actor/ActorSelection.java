@@ -199,7 +199,8 @@ public final class ActorSelection implements Serializable {
             for (SelectionPathElement element : selection.elements()) {
                 path = path.child(element.toString());
             }
-            new EmptyLocalActorRef(owner.provider(), path, owner.system().eventStream()).tell(selection, sender);
+            new EmptyLocalActorRef(owner.provider(), path, owner.underlying().systemImpl().eventStream())
+                    .tell(selection, sender);
         }
     }
 

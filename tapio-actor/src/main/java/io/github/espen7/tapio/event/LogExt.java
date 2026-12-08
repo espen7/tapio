@@ -13,13 +13,52 @@
  */
 package io.github.espen7.tapio.event;
 
+import io.github.espen7.tapio.actor.AbstractExtensionId;
+import io.github.espen7.tapio.actor.ActorSystem;
+import io.github.espen7.tapio.actor.ExtendedActorSystem;
+import io.github.espen7.tapio.actor.Extension;
+import io.github.espen7.tapio.annotation.InternalApi;
+
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** 为单个 EventStream 分配单调递增的 logger ID。 */
-final class LogExt {
+/**
+ * INTERNAL API：作为 {@link ActorSystem} 扩展为 logger Actor 分配单调递增的 ID。
+ */
+@InternalApi
+public final class LogExt implements Extension {
+    private static final AbstractExtensionId<LogExt> ID = new AbstractExtensionId<>() {
+        @Override
+        public LogExt createExtension(ExtendedActorSystem system) {
+            return new LogExt(system);
+        }
+    };
+
     private final AtomicInteger loggerId = new AtomicInteger();
 
-    int id() {
+    /**
+     * 创建绑定指定系统的 {@link LogExt} 扩展实例。
+     *
+     * @param system 所属 ExtendedActorSystem
+     */
+    public LogExt(ExtendedActorSystem system) {
+    }
+
+    /**
+     * 获取指定 {@link ActorSystem} 的 {@link LogExt} 扩展实例。
+     *
+     * @param system 目标 ActorSystem
+     * @return LogExt 实例
+     */
+    public static LogExt get(ActorSystem system) {
+        return ID.get(system);
+    }
+
+    /**
+     * 分配下一个单调递增的 logger ID。
+     *
+     * @return logger ID
+     */
+    public int id() {
         return loggerId.incrementAndGet();
     }
 }

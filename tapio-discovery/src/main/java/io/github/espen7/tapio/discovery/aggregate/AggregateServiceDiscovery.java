@@ -17,11 +17,14 @@ import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.discovery.Discovery;
 import io.github.espen7.tapio.discovery.Lookup;
 import io.github.espen7.tapio.discovery.ServiceDiscovery;
+import io.github.espen7.tapio.event.Logging;
+import io.github.espen7.tapio.event.LoggingAdapter;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executor;
 
 /**
  * INTERNAL API：按顺序聚合多个 {@link ServiceDiscovery} 实现，返回首个非空结果。
@@ -29,12 +32,24 @@ import java.util.concurrent.CompletionStage;
 @InternalApi
 public final class AggregateServiceDiscovery extends ServiceDiscovery {
 
-    private final List<ServiceDiscovery> delegates;
+    private record NamedDelegate(String method, ServiceDiscovery discovery) {
+    }
+
+    private final LoggingAdapter log;
+    private final Executor ec;
+    private final List<NamedDelegate> delegates;
 
     public AggregateServiceDiscovery(ExtendedActorSystem system) {
+        this.log = Logging.getLogger(system, getClass().getName(), getClass());
+        this.ec = system.dispatchers().internalDispatcher();
         List<String> methods = system.settings().config().getStringList("tapio.discovery.aggregate.discovery-methods");
+        if (methods.isEmpty()) {
+            throw new IllegalArgumentException("requirement failed: At least one discovery method should be specified");
+        }
         Discovery discovery = Discovery.get(system);
-        this.delegates = methods.stream().map(discovery::loadServiceDiscovery).toList();
+        this.delegates = methods.stream()
+                .map(method -> new NamedDelegate(method, discovery.loadServiceDiscovery(method)))
+                .toList();
     }
 
     @Override
@@ -43,14 +58,22 @@ public final class AggregateServiceDiscovery extends ServiceDiscovery {
     }
 
     private CompletionStage<Resolved> lookupSequential(int index, Lookup lookup, Duration resolveTimeout) {
-        if (index >= delegates.size()) {
-            return CompletableFuture.completedFuture(new Resolved(lookup.serviceName(), List.of()));
+        NamedDelegate current = delegates.get(index);
+        if (index == delegates.size() - 1) {
+            log.debug("Looking up [{}] with [{}]", lookup, current.method());
+            return current.discovery().lookup(lookup, resolveTimeout);
         }
-        return delegates.get(index).lookup(lookup, resolveTimeout).thenCompose(resolved -> {
-            if (!resolved.addresses().isEmpty()) {
-                return CompletableFuture.completedFuture(resolved);
+        log.debug("Looking up [{}] with [{}]", lookup, current.method());
+        return current.discovery().lookup(lookup, resolveTimeout).handleAsync((resolved, failure) -> {
+            if (failure != null) {
+                log.error(failure, "[{}] Service discovery failed. Trying next discovery method", current.method());
+                return lookupSequential(index + 1, lookup, resolveTimeout);
             }
-            return lookupSequential(index + 1, lookup, resolveTimeout);
-        });
+            if (resolved.addresses().isEmpty()) {
+                log.debug("Method [{}] returned no ResolvedTargets, trying next", current.method());
+                return lookupSequential(index + 1, lookup, resolveTimeout);
+            }
+            return CompletableFuture.completedFuture(resolved);
+        }, ec).thenCompose(stage -> stage);
     }
 }

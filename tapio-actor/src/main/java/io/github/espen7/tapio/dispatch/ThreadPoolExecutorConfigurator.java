@@ -77,13 +77,16 @@ public final class ThreadPoolExecutorConfigurator extends ExecutorServiceConfigu
 
     @Override
     public ExecutorServiceFactory createExecutorServiceFactory(String id, ThreadFactory threadFactory) {
-        ExecutorServiceFactory poolFactory = createExecutorServiceFactory(threadPoolConfig, id, threadFactory);
         if (!isVirtualized) {
-            return poolFactory;
+            return createExecutorServiceFactory(threadPoolConfig, id, threadFactory);
         }
         ThreadFactory namedFactory = threadFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.withName(monitorable.name() + "-" + id)
                 : threadFactory;
+        ThreadFactory carrierFactory = namedFactory instanceof MonitorableThreadFactory monitorable
+                ? monitorable.withName(monitorable.name() + "-CarrierThread")
+                : namedFactory;
+        ExecutorServiceFactory poolFactory = createExecutorServiceFactory(threadPoolConfig, id, carrierFactory);
         String prefix = namedFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.name()
                 : id;

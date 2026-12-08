@@ -80,16 +80,20 @@ public abstract class MessageDispatcherConfigurator {
                     config.getConfig("fork-join-executor"), prerequisites);
             case "thread-pool-executor" -> new ThreadPoolExecutorConfigurator(
                     config.getConfig("thread-pool-executor"), prerequisites);
-            case "virtual-thread-executor" -> new VirtualThreadExecutorConfigurator(
-                    config.getConfig("virtual-thread-executor"), prerequisites);
+            case "virtual-thread-executor" -> {
+                Config vtConfig = config.getConfig("virtual-thread-executor");
+                if (VirtualThreadSupport.isSupported) {
+                    yield new VirtualThreadExecutorConfigurator(vtConfig, prerequisites);
+                }
+                yield configurator(vtConfig.getString("fallback"));
+            }
             default -> {
-                Config execConfig = config.hasPath(executor) ? config.getConfig(executor) : com.typesafe.config.ConfigFactory.empty();
                 try {
                     yield prerequisites.dynamicAccess().createInstanceFor(
                             executor,
                             ExecutorServiceConfigurator.class,
                             java.util.List.<java.util.Map.Entry<Class<?>, Object>>of(
-                                    java.util.Map.entry(Config.class, execConfig),
+                                    java.util.Map.entry(Config.class, config),
                                     java.util.Map.entry(DispatcherPrerequisites.class, prerequisites)));
                 } catch (Throwable failure) {
                     throw new ConfigurationException("Cannot instantiate ExecutorServiceConfigurator type [" + executor

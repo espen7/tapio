@@ -75,11 +75,14 @@ public final class ForkJoinExecutorConfigurator extends ExecutorServiceConfigura
                     "The prerequisites for the ForkJoinExecutorConfigurator is a ForkJoinPool.ForkJoinWorkerThreadFactory!");
         }
         if (isVirtualized) {
+            ForkJoinPool.ForkJoinWorkerThreadFactory carrierFactory = namedFactory instanceof MonitorableThreadFactory monitorable
+                    ? monitorable.withName(monitorable.name() + "-CarrierThread")
+                    : workerFactory;
             String prefix = namedFactory instanceof MonitorableThreadFactory monitorable
                     ? monitorable.name()
                     : id;
             return () -> VirtualThreadSupport.createVirtualized(namedFactory,
-                    new TapioForkJoinPool(parallelism, workerFactory, maximumPoolSize, asyncMode, minimumRunnable),
+                    new TapioForkJoinPool(parallelism, carrierFactory, maximumPoolSize, asyncMode, minimumRunnable),
                     prefix, virtualThreadStartNumber);
         }
         return () -> new TapioForkJoinPool(parallelism, workerFactory, maximumPoolSize, asyncMode, minimumRunnable);

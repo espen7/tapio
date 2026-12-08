@@ -14,7 +14,10 @@
 package io.github.espen7.tapio.dispatch;
 
 import com.typesafe.config.Config;
+import io.github.espen7.tapio.event.Warning;
+import io.github.espen7.tapio.util.NonFatal;
 
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ThreadFactory;
 
 /**
@@ -45,10 +48,26 @@ public final class VirtualThreadExecutorConfigurator extends ExecutorServiceConf
     public ExecutorServiceFactory createExecutorServiceFactory(String id, ThreadFactory threadFactory) {
         String prefix = threadFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.name() + "-" + id
-                : id;
+                : prerequisites.settings().name() + "-" + id;
         ThreadFactory namedFactory = threadFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.withName(monitorable.name() + "-" + id)
                 : threadFactory;
-        return () -> VirtualThreadSupport.createVirtualized(namedFactory, null, prefix, virtualThreadStartNumber);
+        return () -> {
+            ForkJoinPool pool = null;
+            try {
+                pool = VirtualThreadSupport.getVirtualThreadDefaultScheduler();
+            } catch (Throwable error) {
+                if (!NonFatal.apply(error)) {
+                    throw error;
+                }
+                prerequisites.eventStream().publish(new Warning(
+                        "VirtualThreadExecutorConfigurator",
+                        getClass(),
+                        "Failed to get the default scheduler of virtual thread, so the `LoadMetrics` is not available. "
+                                + "Add `--add-opens java.base/java.lang=ALL-UNNAMED` to the JVM options to help this.",
+                        error));
+            }
+            return VirtualThreadSupport.createVirtualized(namedFactory, pool, prefix, virtualThreadStartNumber, false);
+        };
     }
 }

@@ -437,8 +437,8 @@ class DispatcherLifecycleTest {
                 new CaptureActorRef(),
                 new io.github.espen7.tapio.actor.RootActorPath(
                         new io.github.espen7.tapio.actor.Address(ActorPath.Scheme, "dispatcher-lifecycle"))
-                        .child("user").child(name),
-                name);
+                        .child("user").child(name));
+        ref.start();
         return new TestActor(ref, sender, ready, stopped);
     }
 

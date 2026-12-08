@@ -18,6 +18,7 @@ import com.typesafe.config.ConfigObject;
 import io.github.espen7.tapio.util.WildcardIndex;
 
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 将 ActorPath 映射到部署配置
@@ -30,7 +31,7 @@ import java.util.Optional;
 public final class Deployer {
     private final Config config;
     private final Config defaultDeployment;
-    private final WildcardIndex<Deploy> deployments;
+    private final AtomicReference<WildcardIndex<Deploy>> deployments = new AtomicReference<>(new WildcardIndex<>());
 
     /**
      * 从系统配置创建 Deployer。
@@ -40,14 +41,35 @@ public final class Deployer {
     public Deployer(ActorSystem.Settings settings) {
         this.config = settings.config().getConfig(ConfigKeys.ACTOR_DEPLOYMENT);
         this.defaultDeployment = config.getConfig("default");
-        WildcardIndex<Deploy> index = new WildcardIndex<>();
         for (var entry : config.root().entrySet()) {
             if ("default".equals(entry.getKey())) continue;
             if (!(entry.getValue() instanceof ConfigObject object)) continue;
-            Optional<Deploy> deploy = parseConfig(entry.getKey(), object.toConfig());
-            if (deploy.isPresent()) index = index.insert(elements(entry.getKey()), deploy.get());
+            parseConfig(entry.getKey(), object.toConfig()).ifPresent(this::deploy);
         }
-        this.deployments = index;
+    }
+
+    /**
+     * 动态注册部署配置。
+     *
+     * @param d 部署配置
+     */
+    public void deploy(Deploy d) {
+        String[] path = elements(d.path());
+        for (String element : path) {
+            if (element.isEmpty()) {
+                throw new InvalidActorNameException("Actor path element must not be empty (in path [" + d.path() + "])");
+            }
+            if (!"*".equals(element) && !"**".equals(element) && !element.endsWith("*")) {
+                ActorPath.validatePathElement(element, d.path());
+            }
+        }
+        while (true) {
+            WildcardIndex<Deploy> current = deployments.get();
+            WildcardIndex<Deploy> updated = current.insert(path, d);
+            if (deployments.compareAndSet(current, updated)) {
+                return;
+            }
+        }
     }
 
     /**
@@ -57,7 +79,7 @@ public final class Deployer {
      * @return 匹配的部署配置；没有匹配时为 {@link Optional#empty()}
      */
     public Optional<Deploy> lookup(ActorPath path) {
-        return deployments.find(pathElements(path));
+        return deployments.get().find(pathElements(path));
     }
 
     private Optional<Deploy> parseConfig(String key, Config section) {

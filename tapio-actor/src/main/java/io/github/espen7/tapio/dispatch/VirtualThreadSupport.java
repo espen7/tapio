@@ -118,11 +118,35 @@ public final class VirtualThreadSupport {
         return builder.factory();
     }
 
+    /**
+     * 尝试获取 JVM 虚拟线程默认调度器 {@link java.util.concurrent.ForkJoinPool}。
+     *
+     * @return 默认虚拟线程调度器
+     */
+    public static java.util.concurrent.ForkJoinPool getVirtualThreadDefaultScheduler() {
+        try {
+            if (!isSupported) {
+                throw new IllegalArgumentException("Virtual thread is not supported.");
+            }
+            Class<?> vtClass = Class.forName("java.lang.VirtualThread");
+            VarHandle handle = MethodHandles.privateLookupIn(vtClass, PRIVATE_LOOKUP)
+                    .findStaticVarHandle(vtClass, "DEFAULT_SCHEDULER", java.util.concurrent.ForkJoinPool.class);
+            return (java.util.concurrent.ForkJoinPool) handle.get();
+        } catch (Throwable error) {
+            throw new UnsupportedOperationException("Failed to get default scheduler of virtual thread.", error);
+        }
+    }
+
     static ExecutorService createVirtualized(ThreadFactory threadFactory, ExecutorService pool,
             String prefixName, int startNumber) {
+        return createVirtualized(threadFactory, pool, prefixName, startNumber, pool != null);
+    }
+
+    static ExecutorService createVirtualized(ThreadFactory threadFactory, ExecutorService pool,
+            String prefixName, int startNumber, boolean cascadeShutdown) {
         ThreadFactory factory;
         if (threadFactory instanceof MonitorableThreadFactory monitorable) {
-            ThreadFactory vtFactory = newVirtualThreadFactory(monitorable.name(), startNumber, pool);
+            ThreadFactory vtFactory = newVirtualThreadFactory(monitorable.name(), startNumber, cascadeShutdown ? pool : null);
             factory = runnable -> {
                 Thread vt = vtFactory.newThread(runnable);
                 vt.setUncaughtExceptionHandler(monitorable.exceptionHandler());
@@ -132,7 +156,7 @@ public final class VirtualThreadSupport {
                 return vt;
             };
         } else {
-            factory = newVirtualThreadFactory(prefixName, startNumber, pool);
+            factory = newVirtualThreadFactory(prefixName, startNumber, cascadeShutdown ? pool : null);
         }
         java.util.function.Predicate<Executor> loadMetricsProvider = switch (pool) {
             case LoadMetrics metrics -> ignored -> metrics.atFullThrottle();
@@ -140,6 +164,6 @@ public final class VirtualThreadSupport {
                     ignored -> fjPool.getActiveThreadCount() >= fjPool.getParallelism();
             case null, default -> ignored -> true;
         };
-        return new VirtualizedExecutorService(factory, pool, loadMetricsProvider, pool != null);
+        return new VirtualizedExecutorService(factory, pool, loadMetricsProvider, cascadeShutdown);
     }
 }

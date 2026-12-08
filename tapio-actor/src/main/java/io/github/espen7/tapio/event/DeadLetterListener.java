@@ -34,7 +34,7 @@ import java.time.Duration;
 import java.util.Optional;
 
 /** 订阅 dead-letter 事件，并按照系统设置限制日志数量。 */
-public final class DeadLetterListener extends Actor {
+public class DeadLetterListener extends Actor {
     private final EventStream eventStream;
     private final int maxCount;
     private final boolean isAlwaysLoggingDeadLetters;

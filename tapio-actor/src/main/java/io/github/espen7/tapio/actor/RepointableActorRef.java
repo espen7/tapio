@@ -122,16 +122,6 @@ class RepointableActorRef extends ActorRefWithCell implements RepointableRef {
     }
 
     @Override
-    ActorSystemImpl system() {
-        return system;
-    }
-
-    @Override
-    Props props() {
-        return props;
-    }
-
-    @Override
     public ActorPath path() {
         return path;
     }

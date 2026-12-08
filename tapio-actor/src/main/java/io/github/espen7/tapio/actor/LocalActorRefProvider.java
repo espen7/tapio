@@ -144,7 +144,7 @@ public class LocalActorRefProvider extends ActorRefProvider {
     public void init(ActorSystemImpl system) {
         this.rootGuardian = new LocalActorRef(system, Props.create(Guardian.class, rootGuardianStrategy()),
                 system.dispatchers().internalDispatcher(), system.mailboxes().lookup(Mailboxes.DefaultMailboxId),
-                theOneWhoWalksTheBubblesOfSpaceTime, rootPath, rootPath.name(), false) {
+                theOneWhoWalksTheBubblesOfSpaceTime, rootPath) {
             @Override
             public InternalActorRef getParent() {
                 return this;
@@ -180,14 +180,14 @@ public class LocalActorRefProvider extends ActorRefProvider {
             userMailbox = defaultMailbox;
         }
         guardian = new LocalActorRef(system, userProps, userDispatcher, userMailbox, rootGuardian,
-                rootPath.child("user"), "user", false);
+                rootPath.child("user"));
         cell.initChild(guardian);
         guardian.start();
 
         cell.reserveChild("system");
         systemGuardian = new LocalActorRef(system, Props.create(SystemGuardian.class, systemGuardianStrategy(), guardian),
                 system.dispatchers().internalDispatcher(), defaultMailbox, rootGuardian,
-                rootPath.child("system"), "system", false);
+                rootPath.child("system"));
         cell.initChild(systemGuardian);
         systemGuardian.start();
 
@@ -245,7 +245,7 @@ public class LocalActorRefProvider extends ActorRefProvider {
                 return new RepointableActorRef(system, props2, dispatcher, mailboxType, supervisor, path)
                         .initialize(true);
             }
-            return new LocalActorRef(system, props2, dispatcher, mailboxType, supervisor, path, path.name(), false);
+            return new LocalActorRef(system, props2, dispatcher, mailboxType, supervisor, path);
         } catch (RuntimeException error) {
             throw new ConfigurationException(
                     "configuration problem while creating [" + path + "] with dispatcher ["
@@ -254,8 +254,9 @@ public class LocalActorRefProvider extends ActorRefProvider {
     }
 
     private Props resolveProps(Props props, InternalActorRef supervisor, Optional<Deploy> deploy) {
-        String parentDispatcher = supervisor instanceof ActorRefWithCell withCell && withCell.props() != null
-                ? withCell.props().dispatcher() : Deploy.NoDispatcherGiven;
+        String parentDispatcher = supervisor instanceof ActorRefWithCell withCell
+                && withCell.underlying().props() != null
+                ? withCell.underlying().props().dispatcher() : Deploy.NoDispatcherGiven;
         if (deploy.isPresent()) {
             Deploy d = deploy.get();
             String dispatcher = d.dispatcher();

@@ -79,7 +79,7 @@ class LeaseProviderTest {
             assertTrue(l1.release().toCompletableFuture().get(3, TimeUnit.SECONDS));
             assertFalse(l1.checkLease());
 
-            assertThrows(LeaseException.class,
+            assertThrows(IllegalArgumentException.class,
                     () -> provider.getLease("bad", "tapio.coordination.lease", "node-1"));
         } finally {
             system.terminate().toCompletableFuture().get(5, TimeUnit.SECONDS);

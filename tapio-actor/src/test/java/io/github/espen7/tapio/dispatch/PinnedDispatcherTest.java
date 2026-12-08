@@ -165,8 +165,8 @@ class PinnedDispatcherTest {
                 (InternalActorRef) system.deadLetters(),
                 new io.github.espen7.tapio.actor.RootActorPath(
                         new io.github.espen7.tapio.actor.Address(ActorPath.Scheme, ((ActorSystemImpl) system).name()))
-                        .child("user").child(name),
-                name);
+                        .child("user").child(name));
+        actor.start();
         detachedActors.add(actor);
         return actor;
     }

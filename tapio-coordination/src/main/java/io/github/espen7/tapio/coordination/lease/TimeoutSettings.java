@@ -31,9 +31,6 @@ public final class TimeoutSettings {
         this.heartbeatInterval = Objects.requireNonNull(heartbeatInterval, "heartbeatInterval");
         this.heartbeatTimeout = Objects.requireNonNull(heartbeatTimeout, "heartbeatTimeout");
         this.operationTimeout = Objects.requireNonNull(operationTimeout, "operationTimeout");
-        if (heartbeatInterval.compareTo(heartbeatTimeout.dividedBy(2)) >= 0) {
-            throw new IllegalArgumentException("heartbeat-interval must be less than half heartbeat-timeout");
-        }
     }
 
     public static TimeoutSettings create(Config config) {
@@ -45,6 +42,9 @@ public final class TimeoutSettings {
             hbInterval = tenth.compareTo(Duration.ofSeconds(5)) >= 0 ? tenth : Duration.ofSeconds(5);
         } else {
             hbInterval = config.getDuration("heartbeat-interval");
+        }
+        if (hbInterval.compareTo(hbTimeout.dividedBy(2)) >= 0) {
+            throw new IllegalArgumentException("heartbeat-interval must be less than half heartbeat-timeout");
         }
         Duration opTimeout = config.getDuration("lease-operation-timeout");
         return new TimeoutSettings(hbInterval, hbTimeout, opTimeout);

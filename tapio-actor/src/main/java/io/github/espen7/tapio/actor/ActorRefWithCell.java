@@ -20,13 +20,9 @@ public abstract class ActorRefWithCell extends InternalActorRef {
     /** @return 当前用于投递的 cell，外部挂载时可能仍在等待激活 */
     public abstract Cell underlying();
 
-    abstract ActorSystemImpl system();
-
     public abstract InternalActorRef getParent();
 
     abstract InternalActorRef getSingleChild(String name);
 
     abstract List<ActorRef> children();
-
-    abstract Props props();
 }

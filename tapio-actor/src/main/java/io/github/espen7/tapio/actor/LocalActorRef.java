@@ -29,13 +29,11 @@ import java.util.List;
  */
 @InternalApi
 public class LocalActorRef extends ActorRefWithCell implements LocalRef {
-    private final ActorSystemImpl system;
     private final ActorPath path;
     private final ActorCell actorCell;
-    private final String name;
 
     /**
-     * 构造完成后立即创建 ActorCell，并按指定 mailbox type 异步初始化。
+     * 构造本地引用并创建初始化后的 ActorCell（不自动调用 {@link #start()}）。
      *
      * @param system 所属 ActorSystem
      * @param props Actor 创建配置
@@ -43,31 +41,17 @@ public class LocalActorRef extends ActorRefWithCell implements LocalRef {
      * @param mailboxType 创建普通消息队列的 mailbox type
      * @param supervisor supervisor ActorRef
      * @param path ActorPath
-     * @param name parent 下的 child name
      */
     public LocalActorRef(ActorSystemImpl system, Props props, MessageDispatcher dispatcher,
-                         MailboxType mailboxType, InternalActorRef supervisor, ActorPath path, String name) {
-        this(system, props, dispatcher, mailboxType, supervisor, path, name, true);
-    }
-
-    LocalActorRef(ActorSystemImpl system, Props props, MessageDispatcher dispatcher, MailboxType mailboxType,
-                  InternalActorRef supervisor, ActorPath path, String name, boolean start) {
-        this.system = system;
+                         MailboxType mailboxType, InternalActorRef supervisor, ActorPath path) {
         this.path = path;
-        this.name = name;
         this.actorCell = newActorCell(system, this, props, dispatcher, supervisor);
         actorCell.init(true, mailboxType);
-        if (start) start();
     }
 
     @Override
     public void start() {
         actorCell.start();
-    }
-
-    @Override
-    ActorSystemImpl system() {
-        return system;
     }
 
     @Override
@@ -83,11 +67,6 @@ public class LocalActorRef extends ActorRefWithCell implements LocalRef {
     @Override
     List<ActorRef> children() {
         return actorCell.childrenRefs().children();
-    }
-
-    @Override
-    Props props() {
-        return actorCell.props();
     }
 
     @Override
@@ -128,15 +107,6 @@ public class LocalActorRef extends ActorRefWithCell implements LocalRef {
         return actorCell;
     }
 
-    /**
-     * 返回 child name。
-     *
-     * @return child name
-     */
-    public String name() {
-        return name;
-    }
-
     @Override
     public ActorPath path() {
         return path;
@@ -156,7 +126,7 @@ public class LocalActorRef extends ActorRefWithCell implements LocalRef {
 
     @Override
     public ActorRefProvider provider() {
-        return system.provider();
+        return actorCell.systemImpl().provider();
     }
 
     @Override

@@ -35,11 +35,20 @@ public abstract class ServiceDiscovery {
     }
 
     /** 单个已解析的服务目标端点。 */
-    public record ResolvedTarget(String host, Optional<Integer> port, Optional<InetAddress> address) {
+    public record ResolvedTarget(String host, Optional<Integer> port, Optional<InetAddress> address)
+            implements NoSerializationVerificationNeeded {
         public ResolvedTarget {
             Objects.requireNonNull(host, "host");
             port = port == null ? Optional.empty() : port;
             address = address == null ? Optional.empty() : address;
+        }
+
+        public Optional<Integer> getPort() {
+            return port;
+        }
+
+        public Optional<InetAddress> getAddress() {
+            return address;
         }
 
         public static ResolvedTarget create(String host, Optional<Integer> port, Optional<InetAddress> address) {
@@ -70,9 +79,10 @@ public abstract class ServiceDiscovery {
     public abstract CompletionStage<Resolved> lookup(Lookup lookup, Duration resolveTimeout);
 
     /**
-     * 按服务名解析服务实例端点。
+     * 按服务名解析服务实例端点；若符合 SRV 格式则先解析为 SRV {@link Lookup}。
      */
-    public final CompletionStage<Resolved> lookup(String serviceName, Duration resolveTimeout) {
-        return lookup(Lookup.create(serviceName), resolveTimeout);
+    public CompletionStage<Resolved> lookup(String serviceName, Duration resolveTimeout) {
+        return lookup(Lookup.isValidSrv(serviceName) ? Lookup.parseSrv(serviceName) : Lookup.create(serviceName),
+                resolveTimeout);
     }
 }
