@@ -15,7 +15,6 @@ package io.github.espen7.tapio.cluster.ddata;
 import io.github.espen7.tapio.cluster.UniqueAddress;
 
 import java.io.Serial;
-import java.io.Serializable;
 import java.util.Objects;
 
 /**
@@ -23,7 +22,7 @@ import java.util.Objects;
  *
  * @param <A> 存储值类型
  */
-public final class LWWRegister<A> implements ReplicatedData, Serializable {
+public final class LWWRegister<A> implements ReplicatedData, ReplicatedDataSerialization {
     @Serial
     private static final long serialVersionUID = 1L;
 

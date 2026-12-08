@@ -41,6 +41,14 @@ public abstract class Key<T extends ReplicatedData> implements Serializable {
         return id;
     }
 
+    /**
+     * 使用新的键标识符返回同类型的新键实例。
+     *
+     * @param newId 新的键标识符
+     * @return 新键实例
+     */
+    public abstract Key<T> withId(String newId);
+
     @Override
     public final int hashCode() {
         return id.hashCode();

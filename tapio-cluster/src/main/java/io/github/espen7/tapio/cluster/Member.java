@@ -44,6 +44,21 @@ public final class Member implements Comparable<Member>, Serializable {
     public static final Comparator<Member> ORDERING = Comparator.comparing(Member::uniqueAddress);
 
     /**
+     * 按加入顺序排序的成员比较器（最老节点排在最前；同 upNumber 时按地址及 uid 打破平局）。
+     */
+    public static final Comparator<Member> AGE_ORDERING = (a, b) -> {
+        int upCmp = Integer.compare(a.upNumber, b.upNumber);
+        if (upCmp != 0) {
+            return upCmp;
+        }
+        int addrCmp = ADDRESS_ORDERING.compare(a.address(), b.address());
+        if (addrCmp != 0) {
+            return addrCmp;
+        }
+        return Long.compare(a.uniqueAddress.longUid(), b.uniqueAddress.longUid());
+    };
+
+    /**
      * INTERNAL API：Leader 选举排序比较器（Down、Exiting、Joining、WeaklyUp 排在末尾）。
      */
     @InternalApi

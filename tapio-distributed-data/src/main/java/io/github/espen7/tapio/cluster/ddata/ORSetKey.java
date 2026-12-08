@@ -19,7 +19,7 @@ import java.io.Serial;
  *
  * @param <A> 集合元素类型
  */
-public final class ORSetKey<A> extends Key<ORSet<A>> {
+public final class ORSetKey<A> extends Key<ORSet<A>> implements ReplicatedDataSerialization {
     @Serial
     private static final long serialVersionUID = 1L;
 
@@ -30,5 +30,10 @@ public final class ORSetKey<A> extends Key<ORSet<A>> {
     /** 创建 {@link ORSetKey}。 */
     public static <A> ORSetKey<A> create(String id) {
         return new ORSetKey<>(id);
+    }
+
+    @Override
+    public ORSetKey<A> withId(String newId) {
+        return create(newId);
     }
 }

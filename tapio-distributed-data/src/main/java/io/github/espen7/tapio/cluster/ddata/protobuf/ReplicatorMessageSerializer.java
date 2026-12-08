@@ -12,18 +12,20 @@
  */
 package io.github.espen7.tapio.cluster.ddata.protobuf;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedInputStream;
 import com.google.protobuf.CodedOutputStream;
+import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.ExtendedActorSystem;
+import io.github.espen7.tapio.annotation.InternalApi;
+import io.github.espen7.tapio.cluster.Member;
 import io.github.espen7.tapio.cluster.UniqueAddress;
-import io.github.espen7.tapio.cluster.ddata.LWWRegister;
-import io.github.espen7.tapio.cluster.ddata.ORSet;
+import io.github.espen7.tapio.cluster.ddata.Key;
+import io.github.espen7.tapio.cluster.ddata.PruningState;
 import io.github.espen7.tapio.cluster.ddata.ReplicatedData;
 import io.github.espen7.tapio.cluster.ddata.Replicator;
 import io.github.espen7.tapio.cluster.ddata.VersionVector;
-import io.github.espen7.tapio.remote.MessageSerializer;
-import io.github.espen7.tapio.remote.WireFormats;
 import io.github.espen7.tapio.serialization.BaseSerializer;
 import io.github.espen7.tapio.serialization.SerializerWithStringManifest;
 
@@ -31,37 +33,152 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.NotSerializableException;
 import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 /**
- * 分布式数据内部消息与 CRDT 状态的序列化器。
+ * 分布式数据复制协议消息的 Protobuf 序列化器（与上游 {@code ReplicatorMessageSerializer} 对齐）。
  */
 public class ReplicatorMessageSerializer extends SerializerWithStringManifest implements BaseSerializer {
-    private static final String WRITE_MANIFEST = "W";
-    private static final String WRITE_ACK_MANIFEST = "WA";
-    private static final String READ_MANIFEST = "R";
-    private static final String READ_RESULT_MANIFEST = "RR";
-    private static final String GOSSIP_MANIFEST = "G";
-    private static final String LWW_REGISTER_MANIFEST = "LWW";
-    private static final String OR_SET_MANIFEST = "ORS";
+
+    /**
+     * INTERNAL API：面向少量热点消息的轻量环形引用缓存，按配置 TTL 定时失效。
+     */
+    @InternalApi
+    public static final class SmallCache<A, B> {
+        private record Entry<A, B>(A key, B value) {
+        }
+
+        private final AtomicInteger n = new AtomicInteger(0);
+        private final int mask;
+        private final Entry<A, B>[] elements;
+        private final long ttlNanos;
+        private final Function<A, B> getOrAddFactory;
+        private long lastUsed = System.nanoTime();
+
+        @SuppressWarnings("unchecked")
+        public SmallCache(int size, Duration timeToLive, Function<A, B> getOrAddFactory) {
+            if ((size & (size - 1)) != 0 || size <= 0) {
+                throw new IllegalArgumentException("size must be a power of 2");
+            }
+            if (size > 32) {
+                throw new IllegalArgumentException("size must be <= 32");
+            }
+            this.mask = size - 1;
+            this.elements = (Entry<A, B>[]) new Entry<?, ?>[size];
+            this.ttlNanos = timeToLive.toNanos();
+            this.getOrAddFactory = getOrAddFactory;
+        }
+
+        public B get(A a) {
+            return get(a, n.get());
+        }
+
+        private B get(A a, int startPos) {
+            int end = startPos + elements.length;
+            lastUsed = System.nanoTime();
+            for (int i = startPos; i < end; i++) {
+                Entry<A, B> x = elements[i & mask];
+                if (x == null) {
+                    return null;
+                }
+                if (x.key() == a) {
+                    return x.value();
+                }
+            }
+            return null;
+        }
+
+        public void add(A a, B b) {
+            int i = n.incrementAndGet();
+            elements[i & mask] = new Entry<>(a, b);
+            lastUsed = System.nanoTime();
+        }
+
+        public B getOrAdd(A a) {
+            int position = n.get();
+            B c = get(a, position);
+            if (c != null) {
+                return c;
+            }
+            B b2 = getOrAddFactory.apply(a);
+            if (position == n.get()) {
+                add(a, b2);
+                return b2;
+            }
+            B c2 = get(a);
+            if (c2 != null) {
+                return c2;
+            }
+            add(a, b2);
+            return b2;
+        }
+
+        public void evict() {
+            if ((System.nanoTime() - lastUsed) > ttlNanos) {
+                for (int i = 0; i < elements.length; i++) {
+                    elements[i] = null;
+                }
+            }
+        }
+    }
+
+    public static final String GET_MANIFEST = "A";
+    public static final String GET_SUCCESS_MANIFEST = "B";
+    public static final String NOT_FOUND_MANIFEST = "C";
+    public static final String GET_FAILURE_MANIFEST = "D";
+    public static final String SUBSCRIBE_MANIFEST = "E";
+    public static final String UNSUBSCRIBE_MANIFEST = "F";
+    public static final String CHANGED_MANIFEST = "G";
+    public static final String DATA_ENVELOPE_MANIFEST = "H";
+    public static final String WRITE_MANIFEST = "I";
+    public static final String WRITE_ACK_MANIFEST = "J";
+    public static final String READ_MANIFEST = "K";
+    public static final String READ_RESULT_MANIFEST = "L";
+    public static final String STATUS_MANIFEST = "M";
+    public static final String GOSSIP_MANIFEST = "N";
+    public static final String WRITE_NACK_MANIFEST = "O";
+    public static final String DELTA_PROPAGATION_MANIFEST = "Q";
+    public static final String DELTA_NACK_MANIFEST = "R";
+
+    private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final UniqueAddress DUMMY_ADDRESS = new UniqueAddress(
+            new Address("a", "b", "c", 7355), 1L);
 
     private final ExtendedActorSystem system;
     private final int identifier;
+    private final SmallCache<Replicator.Internal.Read, byte[]> readCache;
+    private final SmallCache<Replicator.Internal.Write, byte[]> writeCache;
 
     /**
-     * 构造分布式数据序列化器。
+     * 构造分布式数据复制消息序列化器。
      *
      * @param system 关联的 {@link ExtendedActorSystem}
      */
     public ReplicatorMessageSerializer(ExtendedActorSystem system) {
         this.system = system;
         this.identifier = BaseSerializer.identifierFromConfig(getClass(), system);
+        Duration cacheTtl = system.settings().config()
+                .getDuration("tapio.cluster.distributed-data.serializer-cache-time-to-live");
+        this.readCache = new SmallCache<>(4, cacheTtl, this::encodeReadUnchecked);
+        this.writeCache = new SmallCache<>(4, cacheTtl, this::encodeWriteUnchecked);
+        system.scheduler().scheduleWithFixedDelay(
+                cacheTtl,
+                cacheTtl.dividedBy(2),
+                () -> {
+                    readCache.evict();
+                    writeCache.evict();
+                },
+                system.dispatchers().internalDispatcher());
     }
 
     @Override
@@ -77,14 +194,25 @@ public class ReplicatorMessageSerializer extends SerializerWithStringManifest im
     @Override
     public String manifest(Object o) {
         return switch (o) {
-            case Replicator.Write ignored -> WRITE_MANIFEST;
-            case Replicator.WriteAck ignored -> WRITE_ACK_MANIFEST;
-            case Replicator.Read ignored -> READ_MANIFEST;
-            case Replicator.ReadResult ignored -> READ_RESULT_MANIFEST;
-            case Replicator.Gossip ignored -> GOSSIP_MANIFEST;
-            case LWWRegister<?> ignored -> LWW_REGISTER_MANIFEST;
-            case ORSet<?> ignored -> OR_SET_MANIFEST;
-            default -> throw new IllegalArgumentException("Unsupported ddata message type: " + o.getClass().getName());
+            case Replicator.Internal.DataEnvelope ignored -> DATA_ENVELOPE_MANIFEST;
+            case Replicator.Internal.Write ignored -> WRITE_MANIFEST;
+            case Replicator.Internal.WriteAck ignored -> WRITE_ACK_MANIFEST;
+            case Replicator.Internal.Read ignored -> READ_MANIFEST;
+            case Replicator.Internal.ReadResult ignored -> READ_RESULT_MANIFEST;
+            case Replicator.Internal.DeltaPropagation ignored -> DELTA_PROPAGATION_MANIFEST;
+            case Replicator.Internal.Status ignored -> STATUS_MANIFEST;
+            case Replicator.Get<?> ignored -> GET_MANIFEST;
+            case Replicator.GetSuccess<?> ignored -> GET_SUCCESS_MANIFEST;
+            case Replicator.Changed<?> ignored -> CHANGED_MANIFEST;
+            case Replicator.NotFound<?> ignored -> NOT_FOUND_MANIFEST;
+            case Replicator.GetFailure<?> ignored -> GET_FAILURE_MANIFEST;
+            case Replicator.Subscribe<?> ignored -> SUBSCRIBE_MANIFEST;
+            case Replicator.Unsubscribe<?> ignored -> UNSUBSCRIBE_MANIFEST;
+            case Replicator.Internal.Gossip ignored -> GOSSIP_MANIFEST;
+            case Replicator.Internal.WriteNack ignored -> WRITE_NACK_MANIFEST;
+            case Replicator.Internal.DeltaNack ignored -> DELTA_NACK_MANIFEST;
+            default -> throw new IllegalArgumentException(
+                    "Can't serialize object of type " + o.getClass() + " in [" + getClass().getName() + "]");
         };
     }
 
@@ -92,15 +220,25 @@ public class ReplicatorMessageSerializer extends SerializerWithStringManifest im
     public byte[] toBinary(Object o) {
         try {
             return switch (o) {
-                case Replicator.Write w -> encodeWrite(w);
-                case Replicator.WriteAck wa -> encodeWriteAck(wa);
-                case Replicator.Read r -> encodeRead(r);
-                case Replicator.ReadResult rr -> encodeReadResult(rr);
-                case Replicator.Gossip g -> encodeGossip(g);
-                case LWWRegister<?> reg -> encodeLwwRegister(reg);
-                case ORSet<?> set -> encodeOrSet(set);
+                case Replicator.Internal.DataEnvelope env -> encodeDataEnvelope(env);
+                case Replicator.Internal.Write w -> writeCache.getOrAdd(w);
+                case Replicator.Internal.WriteAck ignored -> EMPTY_BYTES;
+                case Replicator.Internal.Read r -> readCache.getOrAdd(r);
+                case Replicator.Internal.ReadResult rr -> encodeReadResult(rr);
+                case Replicator.Internal.Status s -> encodeStatus(s);
+                case Replicator.Internal.DeltaPropagation dp -> encodeDeltaPropagation(dp);
+                case Replicator.Get<?> g -> encodeGet(g);
+                case Replicator.GetSuccess<?> gs -> encodeGetSuccess(gs);
+                case Replicator.Changed<?> c -> encodeChanged(c);
+                case Replicator.NotFound<?> nf -> encodeNotFound(nf);
+                case Replicator.GetFailure<?> gf -> encodeGetFailure(gf);
+                case Replicator.Subscribe<?> sub -> encodeSubscribe(sub);
+                case Replicator.Unsubscribe<?> unsub -> encodeUnsubscribe(unsub);
+                case Replicator.Internal.Gossip g -> SerializationSupport.compress(encodeGossip(g));
+                case Replicator.Internal.WriteNack ignored -> EMPTY_BYTES;
+                case Replicator.Internal.DeltaNack ignored -> EMPTY_BYTES;
                 default -> throw new IllegalArgumentException(
-                        "Unsupported ddata message type: " + o.getClass().getName());
+                        "Can't serialize object of type " + o.getClass() + " in [" + getClass().getName() + "]");
             };
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -110,16 +248,27 @@ public class ReplicatorMessageSerializer extends SerializerWithStringManifest im
     @Override
     public Object fromBinary(byte[] bytes, String manifest) throws NotSerializableException {
         try {
-            CodedInputStream in = CodedInputStream.newInstance(bytes);
             return switch (manifest) {
-                case WRITE_MANIFEST -> decodeWrite(in);
-                case WRITE_ACK_MANIFEST -> decodeWriteAck(in);
-                case READ_MANIFEST -> decodeRead(in);
-                case READ_RESULT_MANIFEST -> decodeReadResult(in);
-                case GOSSIP_MANIFEST -> decodeGossip(in);
-                case LWW_REGISTER_MANIFEST -> decodeLwwRegister(in);
-                case OR_SET_MANIFEST -> decodeOrSet(in);
-                default -> throw new NotSerializableException("Unknown ddata manifest: " + manifest);
+                case GET_MANIFEST -> decodeGet(bytes);
+                case GET_SUCCESS_MANIFEST -> decodeGetSuccess(bytes);
+                case NOT_FOUND_MANIFEST -> decodeNotFound(bytes);
+                case GET_FAILURE_MANIFEST -> decodeGetFailure(bytes);
+                case SUBSCRIBE_MANIFEST -> decodeSubscribe(bytes);
+                case UNSUBSCRIBE_MANIFEST -> decodeUnsubscribe(bytes);
+                case CHANGED_MANIFEST -> decodeChanged(bytes);
+                case DATA_ENVELOPE_MANIFEST -> decodeDataEnvelope(bytes);
+                case WRITE_MANIFEST -> decodeWrite(bytes);
+                case WRITE_ACK_MANIFEST -> Replicator.Internal.WriteAck.INSTANCE;
+                case READ_MANIFEST -> decodeRead(bytes);
+                case READ_RESULT_MANIFEST -> decodeReadResult(bytes);
+                case STATUS_MANIFEST -> decodeStatus(bytes);
+                case GOSSIP_MANIFEST -> decodeGossip(SerializationSupport.decompress(bytes));
+                case DELTA_PROPAGATION_MANIFEST -> decodeDeltaPropagation(bytes);
+                case WRITE_NACK_MANIFEST -> Replicator.Internal.WriteNack.INSTANCE;
+                case DELTA_NACK_MANIFEST -> Replicator.Internal.DeltaNack.INSTANCE;
+                default -> throw new NotSerializableException(
+                        "Unimplemented deserialization of message with manifest [" + manifest
+                                + "] in [" + getClass().getName() + "]");
             };
         } catch (NotSerializableException e) {
             throw e;
@@ -131,317 +280,594 @@ public class ReplicatorMessageSerializer extends SerializerWithStringManifest im
         }
     }
 
-    private byte[] encodeWrite(Replicator.Write w) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream out = CodedOutputStream.newInstance(baos);
-        out.writeString(1, w.keyId());
-        writeDataEnvelope(out, 2, w.envelope());
-        out.writeInt64(3, w.correlationId());
-        out.flush();
-        return baos.toByteArray();
+    private byte[] encodeReadUnchecked(Replicator.Internal.Read read) {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            CodedOutputStream out = CodedOutputStream.newInstance(baos);
+            out.writeString(1, read.key());
+            if (read.fromNode().isPresent()) {
+                SerializationSupport.writeUniqueAddress(out, 2, read.fromNode().get());
+            }
+            out.flush();
+            return baos.toByteArray();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
-    private Replicator.Write decodeWrite(CodedInputStream in) throws IOException, NotSerializableException {
-        String keyId = "";
-        Replicator.DataEnvelope envelope = null;
-        long correlationId = 0L;
+    private Replicator.Internal.Read decodeRead(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        String key = "";
+        UniqueAddress fromNode = null;
         while (!in.isAtEnd()) {
             int tag = in.readTag();
             switch (tag >>> 3) {
-                case 1 -> keyId = in.readString();
-                case 2 -> envelope = readDataEnvelope(in.readByteArray());
-                case 3 -> correlationId = in.readInt64();
+                case 1 -> key = in.readString();
+                case 2 -> fromNode = SerializationSupport.readUniqueAddress(in.readByteArray());
                 default -> in.skipField(tag);
             }
         }
-        return new Replicator.Write(keyId, envelope, correlationId);
+        return new Replicator.Internal.Read(key, Optional.ofNullable(fromNode));
     }
 
-    private byte[] encodeWriteAck(Replicator.WriteAck wa) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream out = CodedOutputStream.newInstance(baos);
-        out.writeInt64(1, wa.correlationId());
-        out.flush();
-        return baos.toByteArray();
-    }
-
-    private Replicator.WriteAck decodeWriteAck(CodedInputStream in) throws IOException {
-        long correlationId = 0L;
-        while (!in.isAtEnd()) {
-            int tag = in.readTag();
-            if ((tag >>> 3) == 1) {
-                correlationId = in.readInt64();
-            } else {
-                in.skipField(tag);
+    private byte[] encodeWriteUnchecked(Replicator.Internal.Write write) {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            CodedOutputStream out = CodedOutputStream.newInstance(baos);
+            out.writeString(1, write.key());
+            out.writeByteArray(2, encodeDataEnvelope(write.envelope()));
+            if (write.fromNode().isPresent()) {
+                SerializationSupport.writeUniqueAddress(out, 3, write.fromNode().get());
             }
+            out.flush();
+            return baos.toByteArray();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
-        return new Replicator.WriteAck(correlationId);
     }
 
-    private byte[] encodeRead(Replicator.Read r) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream out = CodedOutputStream.newInstance(baos);
-        out.writeString(1, r.keyId());
-        out.writeInt64(2, r.correlationId());
-        out.flush();
-        return baos.toByteArray();
-    }
-
-    private Replicator.Read decodeRead(CodedInputStream in) throws IOException {
-        String keyId = "";
-        long correlationId = 0L;
+    private Replicator.Internal.Write decodeWrite(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        String key = "";
+        Replicator.Internal.DataEnvelope envelope = null;
+        UniqueAddress fromNode = null;
         while (!in.isAtEnd()) {
             int tag = in.readTag();
             switch (tag >>> 3) {
-                case 1 -> keyId = in.readString();
-                case 2 -> correlationId = in.readInt64();
+                case 1 -> key = in.readString();
+                case 2 -> envelope = decodeDataEnvelope(in.readByteArray());
+                case 3 -> fromNode = SerializationSupport.readUniqueAddress(in.readByteArray());
                 default -> in.skipField(tag);
             }
         }
-        return new Replicator.Read(keyId, correlationId);
+        return new Replicator.Internal.Write(key, envelope, Optional.ofNullable(fromNode));
     }
 
-    private byte[] encodeReadResult(Replicator.ReadResult rr) throws IOException {
+    private byte[] encodeReadResult(Replicator.Internal.ReadResult rr) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
-        out.writeInt64(1, rr.correlationId());
         if (rr.envelope().isPresent()) {
-            writeDataEnvelope(out, 2, rr.envelope().get());
+            out.writeByteArray(1, encodeDataEnvelope(rr.envelope().get()));
         }
         out.flush();
         return baos.toByteArray();
     }
 
-    private Replicator.ReadResult decodeReadResult(CodedInputStream in) throws IOException, NotSerializableException {
-        long correlationId = 0L;
-        Replicator.DataEnvelope envelope = null;
-        while (!in.isAtEnd()) {
-            int tag = in.readTag();
-            switch (tag >>> 3) {
-                case 1 -> correlationId = in.readInt64();
-                case 2 -> envelope = readDataEnvelope(in.readByteArray());
-                default -> in.skipField(tag);
-            }
-        }
-        return new Replicator.ReadResult(correlationId, Optional.ofNullable(envelope));
-    }
-
-    private byte[] encodeGossip(Replicator.Gossip g) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream out = CodedOutputStream.newInstance(baos);
-        for (Map.Entry<String, Replicator.DataEnvelope> entry : g.updatedData().entrySet()) {
-            ByteArrayOutputStream entryBaos = new ByteArrayOutputStream();
-            CodedOutputStream entryOut = CodedOutputStream.newInstance(entryBaos);
-            entryOut.writeString(1, entry.getKey());
-            writeDataEnvelope(entryOut, 2, entry.getValue());
-            entryOut.flush();
-            out.writeByteArray(1, entryBaos.toByteArray());
-        }
-        out.flush();
-        return baos.toByteArray();
-    }
-
-    private Replicator.Gossip decodeGossip(CodedInputStream in) throws IOException, NotSerializableException {
-        Map<String, Replicator.DataEnvelope> updated = new HashMap<>();
+    private Replicator.Internal.ReadResult decodeReadResult(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        Replicator.Internal.DataEnvelope envelope = null;
         while (!in.isAtEnd()) {
             int tag = in.readTag();
             if ((tag >>> 3) == 1) {
-                CodedInputStream entryIn = CodedInputStream.newInstance(in.readByteArray());
-                String keyId = "";
-                Replicator.DataEnvelope env = null;
-                while (!entryIn.isAtEnd()) {
-                    int entryTag = entryIn.readTag();
-                    switch (entryTag >>> 3) {
-                        case 1 -> keyId = entryIn.readString();
-                        case 2 -> env = readDataEnvelope(entryIn.readByteArray());
-                        default -> entryIn.skipField(entryTag);
-                    }
-                }
-                if (env != null) {
-                    updated.put(keyId, env);
-                }
+                envelope = decodeDataEnvelope(in.readByteArray());
             } else {
                 in.skipField(tag);
             }
         }
-        return new Replicator.Gossip(updated);
+        return new Replicator.Internal.ReadResult(Optional.ofNullable(envelope));
     }
 
-    private void writeDataEnvelope(CodedOutputStream out, int fieldNum, Replicator.DataEnvelope envelope)
-            throws IOException {
-        WireFormats.SerializedMessage sm = MessageSerializer.serialize(system, envelope.data());
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream envOut = CodedOutputStream.newInstance(baos);
-        sm.writePayloadTo(envOut);
-        envOut.flush();
-        out.writeByteArray(fieldNum, baos.toByteArray());
-    }
-
-    private Replicator.DataEnvelope readDataEnvelope(byte[] bytes) throws IOException, NotSerializableException {
-        WireFormats.SerializedMessage sm = WireFormats.SerializedMessage.parsePayloadFrom(
-                CodedInputStream.newInstance(bytes));
-        ReplicatedData data = (ReplicatedData) MessageSerializer.deserialize(system, sm);
-        return new Replicator.DataEnvelope(data);
-    }
-
-    private byte[] encodeLwwRegister(LWWRegister<?> reg) throws IOException {
+    private byte[] encodeDataEnvelope(Replicator.Internal.DataEnvelope env) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
-        writeUniqueAddress(out, 1, reg.updatedBy());
-        out.writeInt64(2, reg.timestamp());
-        writePayload(out, 3, reg.value());
-        out.flush();
-        return baos.toByteArray();
-    }
+        SerializationSupport.writePayload(out, 1, system, env.data());
 
-    private LWWRegister<Object> decodeLwwRegister(CodedInputStream in) throws IOException, NotSerializableException {
-        UniqueAddress node = null;
-        long timestamp = 0L;
-        Object value = null;
-        while (!in.isAtEnd()) {
-            int tag = in.readTag();
-            switch (tag >>> 3) {
-                case 1 -> node = readUniqueAddress(in.readByteArray());
-                case 2 -> timestamp = in.readInt64();
-                case 3 -> value = readPayload(in.readByteArray());
-                default -> in.skipField(tag);
+        if (!env.pruning().isEmpty()) {
+            TreeMap<UniqueAddress, PruningState> sortedPruning = new TreeMap<>(env.pruning());
+            for (Map.Entry<UniqueAddress, PruningState> entry : sortedPruning.entrySet()) {
+                ByteArrayOutputStream pBaos = new ByteArrayOutputStream();
+                CodedOutputStream pOut = CodedOutputStream.newInstance(pBaos);
+                SerializationSupport.writeUniqueAddress(pOut, 1, entry.getKey());
+                PruningState state = entry.getValue();
+                if (state instanceof PruningState.PruningInitialized init) {
+                    List<Address> sortedSeen = new ArrayList<>(init.seen());
+                    sortedSeen.sort(Member.ADDRESS_ORDERING);
+                    for (Address a : sortedSeen) {
+                        SerializationSupport.writeAddress(pOut, 2, a);
+                    }
+                    SerializationSupport.writeUniqueAddress(pOut, 3, init.owner());
+                    pOut.writeBool(4, false);
+                } else if (state instanceof PruningState.PruningPerformed perf) {
+                    pOut.writeBool(4, true);
+                    pOut.writeInt64(5, perf.obsoleteTime());
+                    SerializationSupport.writeUniqueAddress(pOut, 3, DUMMY_ADDRESS);
+                }
+                pOut.flush();
+                out.writeByteArray(2, pBaos.toByteArray());
             }
         }
-        if (node == null) {
-            throw new NotSerializableException("Missing node in LWWRegister");
-        }
-        return new LWWRegister<>(node, value, timestamp);
-    }
 
-    private byte[] encodeOrSet(ORSet<?> set) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream out = CodedOutputStream.newInstance(baos);
-        writeVersionVector(out, 1, set.vvector());
-        List<Map.Entry<?, VersionVector>> sortedEntries = new ArrayList<>(set.elementsMap().entrySet());
-        sortedEntries.sort(Comparator.comparing(e -> String.valueOf(e.getKey())));
-        for (Map.Entry<?, VersionVector> entry : sortedEntries) {
-            ByteArrayOutputStream entryBaos = new ByteArrayOutputStream();
-            CodedOutputStream entryOut = CodedOutputStream.newInstance(entryBaos);
-            writePayload(entryOut, 1, entry.getKey());
-            writeVersionVector(entryOut, 2, entry.getValue());
-            entryOut.flush();
-            out.writeByteArray(2, entryBaos.toByteArray());
+        if (!env.deltaVersions().isEmpty()) {
+            SerializationSupport.writeVersionVector(out, 3, env.deltaVersions());
         }
         out.flush();
         return baos.toByteArray();
     }
 
-    private ORSet<Object> decodeOrSet(CodedInputStream in) throws IOException, NotSerializableException {
-        VersionVector vvector = VersionVector.EMPTY;
-        Map<Object, VersionVector> elements = new HashMap<>();
+    private Replicator.Internal.DataEnvelope decodeDataEnvelope(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        ReplicatedData data = null;
+        Map<UniqueAddress, PruningState> pruning = new HashMap<>();
+        VersionVector deltaVersions = VersionVector.EMPTY;
         while (!in.isAtEnd()) {
             int tag = in.readTag();
             switch (tag >>> 3) {
-                case 1 -> vvector = readVersionVector(in.readByteArray());
+                case 1 -> data = (ReplicatedData) SerializationSupport.readPayload(system, in.readByteArray());
                 case 2 -> {
-                    CodedInputStream entryIn = CodedInputStream.newInstance(in.readByteArray());
-                    Object elem = null;
-                    VersionVector dot = VersionVector.EMPTY;
-                    while (!entryIn.isAtEnd()) {
-                        int entryTag = entryIn.readTag();
-                        switch (entryTag >>> 3) {
-                            case 1 -> elem = readPayload(entryIn.readByteArray());
-                            case 2 -> dot = readVersionVector(entryIn.readByteArray());
-                            default -> entryIn.skipField(entryTag);
+                    CodedInputStream pIn = CodedInputStream.newInstance(in.readByteArray());
+                    UniqueAddress removed = null;
+                    Set<Address> seen = new HashSet<>();
+                    UniqueAddress owner = null;
+                    boolean performed = false;
+                    boolean hasObsoleteTime = false;
+                    long obsoleteTime = Long.MAX_VALUE;
+                    while (!pIn.isAtEnd()) {
+                        int pTag = pIn.readTag();
+                        switch (pTag >>> 3) {
+                            case 1 -> removed = SerializationSupport.readUniqueAddress(pIn.readByteArray());
+                            case 2 -> seen.add(SerializationSupport.readAddress(pIn.readByteArray()));
+                            case 3 -> owner = SerializationSupport.readUniqueAddress(pIn.readByteArray());
+                            case 4 -> performed = pIn.readBool();
+                            case 5 -> {
+                                obsoleteTime = pIn.readInt64();
+                                hasObsoleteTime = true;
+                            }
+                            default -> pIn.skipField(pTag);
                         }
                     }
-                    if (elem != null) {
-                        elements.put(elem, dot);
+                    if (removed != null) {
+                        PruningState ps = performed
+                                ? new PruningState.PruningPerformed(hasObsoleteTime ? obsoleteTime : Long.MAX_VALUE)
+                                : new PruningState.PruningInitialized(owner, seen);
+                        pruning.put(removed, ps);
                     }
                 }
+                case 3 -> deltaVersions = SerializationSupport.readVersionVector(in.readByteArray());
                 default -> in.skipField(tag);
             }
         }
-        return new ORSet<>(elements, vvector);
+        return new Replicator.Internal.DataEnvelope(data, pruning, deltaVersions);
     }
 
-    private static void writeUniqueAddress(CodedOutputStream out, int fieldNum, UniqueAddress ua) throws IOException {
-        ByteArrayOutputStream addrBaos = new ByteArrayOutputStream();
-        CodedOutputStream addrOut = CodedOutputStream.newInstance(addrBaos);
-        WireFormats.writeAddressData(addrOut, ua.address());
-        addrOut.flush();
+    private byte[] encodeStatus(Replicator.Internal.Status status) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream uaOut = CodedOutputStream.newInstance(baos);
-        uaOut.writeByteArray(1, addrBaos.toByteArray());
-        uaOut.writeUInt64(2, ua.longUid());
-        uaOut.flush();
-        out.writeByteArray(fieldNum, baos.toByteArray());
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        out.writeInt32(1, status.chunk());
+        out.writeInt32(2, status.totChunks());
+        for (Map.Entry<String, Replicator.Internal.DigestEntry> entry : status.digests().entrySet()) {
+            ByteArrayOutputStream eBaos = new ByteArrayOutputStream();
+            CodedOutputStream eOut = CodedOutputStream.newInstance(eBaos);
+            eOut.writeString(1, entry.getKey());
+            eOut.writeBytes(2, entry.getValue().digest());
+            if (entry.getValue().usedTimestamp() != 0L) {
+                eOut.writeInt64(3, entry.getValue().usedTimestamp());
+            }
+            eOut.flush();
+            out.writeByteArray(3, eBaos.toByteArray());
+        }
+        if (status.toSystemUid().isPresent()) {
+            out.writeInt64(4, status.toSystemUid().get());
+        }
+        if (status.fromSystemUid().isPresent()) {
+            out.writeInt64(5, status.fromSystemUid().get());
+        }
+        out.flush();
+        return baos.toByteArray();
     }
 
-    private static UniqueAddress readUniqueAddress(byte[] bytes) throws IOException {
+    private Replicator.Internal.Status decodeStatus(byte[] bytes) throws IOException {
         CodedInputStream in = CodedInputStream.newInstance(bytes);
-        Address address = null;
-        long uid = 0L;
+        int chunk = 0;
+        int totChunks = 1;
+        Map<String, Replicator.Internal.DigestEntry> digests = new HashMap<>();
+        Long toUid = null;
+        Long fromUid = null;
         while (!in.isAtEnd()) {
             int tag = in.readTag();
             switch (tag >>> 3) {
-                case 1 -> address = WireFormats.readAddressData(CodedInputStream.newInstance(in.readByteArray()));
-                case 2 -> uid = in.readUInt64();
+                case 1 -> chunk = in.readInt32();
+                case 2 -> totChunks = in.readInt32();
+                case 3 -> {
+                    CodedInputStream eIn = CodedInputStream.newInstance(in.readByteArray());
+                    String key = "";
+                    ByteString digest = ByteString.EMPTY;
+                    long ts = 0L;
+                    while (!eIn.isAtEnd()) {
+                        int eTag = eIn.readTag();
+                        switch (eTag >>> 3) {
+                            case 1 -> key = eIn.readString();
+                            case 2 -> digest = eIn.readBytes();
+                            case 3 -> ts = eIn.readInt64();
+                            default -> eIn.skipField(eTag);
+                        }
+                    }
+                    digests.put(key, new Replicator.Internal.DigestEntry(digest, ts));
+                }
+                case 4 -> toUid = in.readInt64();
+                case 5 -> fromUid = in.readInt64();
                 default -> in.skipField(tag);
             }
         }
-        return new UniqueAddress(address, uid);
+        return new Replicator.Internal.Status(
+                digests, chunk, totChunks, Optional.ofNullable(toUid), Optional.ofNullable(fromUid));
     }
 
-    private static void writeVersionVector(CodedOutputStream out, int fieldNum, VersionVector vv) throws IOException {
+    private byte[] encodeGossip(Replicator.Internal.Gossip gossip) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream vvOut = CodedOutputStream.newInstance(baos);
-        for (Map.Entry<UniqueAddress, Long> entry : vv.versions().entrySet()) {
-            ByteArrayOutputStream entryBaos = new ByteArrayOutputStream();
-            CodedOutputStream entryOut = CodedOutputStream.newInstance(entryBaos);
-            writeUniqueAddress(entryOut, 1, entry.getKey());
-            entryOut.writeInt64(2, entry.getValue());
-            entryOut.flush();
-            vvOut.writeByteArray(1, entryBaos.toByteArray());
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        out.writeBool(1, gossip.sendBack());
+        for (Map.Entry<String, Replicator.Internal.GossipEntry> entry : gossip.updatedData().entrySet()) {
+            ByteArrayOutputStream eBaos = new ByteArrayOutputStream();
+            CodedOutputStream eOut = CodedOutputStream.newInstance(eBaos);
+            eOut.writeString(1, entry.getKey());
+            eOut.writeByteArray(2, encodeDataEnvelope(entry.getValue().envelope()));
+            if (entry.getValue().usedTimestamp() != 0L) {
+                eOut.writeInt64(3, entry.getValue().usedTimestamp());
+            }
+            eOut.flush();
+            out.writeByteArray(2, eBaos.toByteArray());
         }
-        vvOut.flush();
-        out.writeByteArray(fieldNum, baos.toByteArray());
+        if (gossip.toSystemUid().isPresent()) {
+            out.writeInt64(3, gossip.toSystemUid().get());
+        }
+        if (gossip.fromSystemUid().isPresent()) {
+            out.writeInt64(4, gossip.fromSystemUid().get());
+        }
+        out.flush();
+        return baos.toByteArray();
     }
 
-    private static VersionVector readVersionVector(byte[] bytes) throws IOException {
+    private Replicator.Internal.Gossip decodeGossip(byte[] bytes) throws IOException {
         CodedInputStream in = CodedInputStream.newInstance(bytes);
-        TreeMap<UniqueAddress, Long> versions = new TreeMap<>();
+        boolean sendBack = false;
+        Map<String, Replicator.Internal.GossipEntry> updatedData = new HashMap<>();
+        Long toUid = null;
+        Long fromUid = null;
         while (!in.isAtEnd()) {
             int tag = in.readTag();
-            if ((tag >>> 3) == 1) {
-                CodedInputStream entryIn = CodedInputStream.newInstance(in.readByteArray());
-                UniqueAddress ua = null;
-                long ver = 0L;
-                while (!entryIn.isAtEnd()) {
-                    int entryTag = entryIn.readTag();
-                    switch (entryTag >>> 3) {
-                        case 1 -> ua = readUniqueAddress(entryIn.readByteArray());
-                        case 2 -> ver = entryIn.readInt64();
-                        default -> entryIn.skipField(entryTag);
+            switch (tag >>> 3) {
+                case 1 -> sendBack = in.readBool();
+                case 2 -> {
+                    CodedInputStream eIn = CodedInputStream.newInstance(in.readByteArray());
+                    String key = "";
+                    Replicator.Internal.DataEnvelope env = null;
+                    long ts = 0L;
+                    while (!eIn.isAtEnd()) {
+                        int eTag = eIn.readTag();
+                        switch (eTag >>> 3) {
+                            case 1 -> key = eIn.readString();
+                            case 2 -> env = decodeDataEnvelope(eIn.readByteArray());
+                            case 3 -> ts = eIn.readInt64();
+                            default -> eIn.skipField(eTag);
+                        }
+                    }
+                    if (env != null) {
+                        updatedData.put(key, new Replicator.Internal.GossipEntry(env, ts));
                     }
                 }
-                if (ua != null) {
-                    versions.put(ua, ver);
-                }
-            } else {
-                in.skipField(tag);
+                case 3 -> toUid = in.readInt64();
+                case 4 -> fromUid = in.readInt64();
+                default -> in.skipField(tag);
             }
         }
-        return new VersionVector(versions);
+        return new Replicator.Internal.Gossip(
+                updatedData, sendBack, Optional.ofNullable(toUid), Optional.ofNullable(fromUid));
     }
 
-    private void writePayload(CodedOutputStream out, int fieldNum, Object value) throws IOException {
-        WireFormats.SerializedMessage sm = MessageSerializer.serialize(system, value);
+    private byte[] encodeDeltaPropagation(Replicator.Internal.DeltaPropagation dp) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        CodedOutputStream pOut = CodedOutputStream.newInstance(baos);
-        sm.writePayloadTo(pOut);
-        pOut.flush();
-        out.writeByteArray(fieldNum, baos.toByteArray());
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        SerializationSupport.writeUniqueAddress(out, 1, dp.fromNodeAddress());
+        if (dp.reply()) {
+            out.writeBool(2, true);
+        }
+        for (Map.Entry<String, Replicator.Internal.Delta> entry : dp.deltas().entrySet()) {
+            Replicator.Internal.Delta delta = entry.getValue();
+            ByteArrayOutputStream eBaos = new ByteArrayOutputStream();
+            CodedOutputStream eOut = CodedOutputStream.newInstance(eBaos);
+            eOut.writeString(1, entry.getKey());
+            eOut.writeByteArray(2, encodeDataEnvelope(delta.dataEnvelope()));
+            eOut.writeInt64(3, delta.fromSeqNr());
+            if (delta.toSeqNr() != delta.fromSeqNr()) {
+                eOut.writeInt64(4, delta.toSeqNr());
+            }
+            eOut.flush();
+            out.writeByteArray(3, eBaos.toByteArray());
+        }
+        out.flush();
+        return baos.toByteArray();
     }
 
-    private Object readPayload(byte[] bytes) throws IOException, NotSerializableException {
-        WireFormats.SerializedMessage sm = WireFormats.SerializedMessage.parsePayloadFrom(
-                CodedInputStream.newInstance(bytes));
-        return MessageSerializer.deserialize(system, sm);
+    private Replicator.Internal.DeltaPropagation decodeDeltaPropagation(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        UniqueAddress fromNode = null;
+        boolean reply = false;
+        Map<String, Replicator.Internal.Delta> deltas = new HashMap<>();
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> fromNode = SerializationSupport.readUniqueAddress(in.readByteArray());
+                case 2 -> reply = in.readBool();
+                case 3 -> {
+                    CodedInputStream eIn = CodedInputStream.newInstance(in.readByteArray());
+                    String key = "";
+                    Replicator.Internal.DataEnvelope env = null;
+                    long fromSeqNr = 0L;
+                    boolean hasToSeqNr = false;
+                    long toSeqNr = 0L;
+                    while (!eIn.isAtEnd()) {
+                        int eTag = eIn.readTag();
+                        switch (eTag >>> 3) {
+                            case 1 -> key = eIn.readString();
+                            case 2 -> env = decodeDataEnvelope(eIn.readByteArray());
+                            case 3 -> fromSeqNr = eIn.readInt64();
+                            case 4 -> {
+                                toSeqNr = eIn.readInt64();
+                                hasToSeqNr = true;
+                            }
+                            default -> eIn.skipField(eTag);
+                        }
+                    }
+                    if (env != null) {
+                        deltas.put(key, new Replicator.Internal.Delta(
+                                env, fromSeqNr, hasToSeqNr ? toSeqNr : fromSeqNr));
+                    }
+                }
+                default -> in.skipField(tag);
+            }
+        }
+        return new Replicator.Internal.DeltaPropagation(fromNode, reply, deltas);
+    }
+
+    private byte[] encodeGet(Replicator.Get<?> get) throws IOException {
+        long timeoutMillis = get.consistency().timeout().toMillis();
+        if (timeoutMillis > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("Timeouts must fit in a 32-bit unsigned int");
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        SerializationSupport.writePayload(out, 1, system, get.key());
+        out.writeInt32(2, (int) timeoutMillis);
+        switch (get.consistency()) {
+            case Replicator.ReadLocal ignored -> out.writeInt32(3, 1);
+            case Replicator.ReadFrom rf -> out.writeInt32(3, rf.n());
+            case Replicator.ReadMajority rm -> {
+                out.writeInt32(3, 0);
+                if (rm.minCap() != 0) {
+                    out.writeInt32(5, rm.minCap());
+                }
+            }
+            case Replicator.ReadMajorityPlus rmp -> {
+                out.writeInt32(3, 0);
+                if (rmp.minCap() != 0) {
+                    out.writeInt32(5, rmp.minCap());
+                }
+                if (rmp.additional() != 0) {
+                    out.writeInt32(6, rmp.additional());
+                }
+            }
+            case Replicator.ReadAll ignored -> out.writeInt32(3, -1);
+        }
+        if (get.request().isPresent()) {
+            SerializationSupport.writePayload(out, 4, system, get.request().get());
+        }
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Replicator.Get<ReplicatedData> decodeGet(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        Key<ReplicatedData> key = null;
+        int rawTimeout = 0;
+        int consistencyCode = 1;
+        int minCap = 0;
+        boolean hasAdditional = false;
+        int additional = 0;
+        Object request = null;
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> key = (Key<ReplicatedData>) SerializationSupport.readPayload(system, in.readByteArray());
+                case 2 -> rawTimeout = in.readInt32();
+                case 3 -> consistencyCode = in.readInt32();
+                case 4 -> request = SerializationSupport.readPayload(system, in.readByteArray());
+                case 5 -> minCap = in.readInt32();
+                case 6 -> {
+                    additional = in.readInt32();
+                    hasAdditional = true;
+                }
+                default -> in.skipField(tag);
+            }
+        }
+        long timeoutMillis = Integer.toUnsignedLong(rawTimeout);
+        Duration timeout = Duration.ofMillis(timeoutMillis);
+        Replicator.ReadConsistency consistency = switch (consistencyCode) {
+            case 0 -> hasAdditional
+                    ? new Replicator.ReadMajorityPlus(timeout, additional, minCap)
+                    : new Replicator.ReadMajority(timeout, minCap);
+            case -1 -> new Replicator.ReadAll(timeout);
+            case 1 -> Replicator.ReadLocal.INSTANCE;
+            default -> new Replicator.ReadFrom(consistencyCode, timeout);
+        };
+        return new Replicator.Get<>(key, consistency, Optional.ofNullable(request));
+    }
+
+    private byte[] encodeGetSuccess(Replicator.GetSuccess<?> gs) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        SerializationSupport.writePayload(out, 1, system, gs.key());
+        SerializationSupport.writePayload(out, 2, system, gs.dataValue());
+        if (gs.request().isPresent()) {
+            SerializationSupport.writePayload(out, 3, system, gs.request().get());
+        }
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Replicator.GetSuccess<ReplicatedData> decodeGetSuccess(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        Key<ReplicatedData> key = null;
+        ReplicatedData data = null;
+        Object request = null;
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> key = (Key<ReplicatedData>) SerializationSupport.readPayload(system, in.readByteArray());
+                case 2 -> data = (ReplicatedData) SerializationSupport.readPayload(system, in.readByteArray());
+                case 3 -> request = SerializationSupport.readPayload(system, in.readByteArray());
+                default -> in.skipField(tag);
+            }
+        }
+        return new Replicator.GetSuccess<>(key, Optional.ofNullable(request), data);
+    }
+
+    private byte[] encodeKeyOptionalRequest(Key<?> key, Optional<Object> request) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        SerializationSupport.writePayload(out, 1, system, key);
+        if (request.isPresent()) {
+            SerializationSupport.writePayload(out, 2, system, request.get());
+        }
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    private byte[] encodeNotFound(Replicator.NotFound<?> nf) throws IOException {
+        return encodeKeyOptionalRequest(nf.key(), nf.request());
+    }
+
+    @SuppressWarnings("unchecked")
+    private Replicator.NotFound<ReplicatedData> decodeNotFound(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        Key<ReplicatedData> key = null;
+        Object request = null;
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> key = (Key<ReplicatedData>) SerializationSupport.readPayload(system, in.readByteArray());
+                case 2 -> request = SerializationSupport.readPayload(system, in.readByteArray());
+                default -> in.skipField(tag);
+            }
+        }
+        return new Replicator.NotFound<>(key, Optional.ofNullable(request));
+    }
+
+    private byte[] encodeGetFailure(Replicator.GetFailure<?> gf) throws IOException {
+        return encodeKeyOptionalRequest(gf.key(), gf.request());
+    }
+
+    @SuppressWarnings("unchecked")
+    private Replicator.GetFailure<ReplicatedData> decodeGetFailure(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        Key<ReplicatedData> key = null;
+        Object request = null;
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> key = (Key<ReplicatedData>) SerializationSupport.readPayload(system, in.readByteArray());
+                case 2 -> request = SerializationSupport.readPayload(system, in.readByteArray());
+                default -> in.skipField(tag);
+            }
+        }
+        return new Replicator.GetFailure<>(key, Optional.ofNullable(request));
+    }
+
+    private byte[] encodeSubscribe(Replicator.Subscribe<?> sub) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        SerializationSupport.writePayload(out, 1, system, sub.key());
+        out.writeString(2, SerializationSupport.serializedActorPath(sub.subscriber()));
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Replicator.Subscribe<ReplicatedData> decodeSubscribe(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        Key<ReplicatedData> key = null;
+        String refPath = null;
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> key = (Key<ReplicatedData>) SerializationSupport.readPayload(system, in.readByteArray());
+                case 2 -> refPath = in.readString();
+                default -> in.skipField(tag);
+            }
+        }
+        ActorRef ref = SerializationSupport.resolveActorRef(system, refPath);
+        return new Replicator.Subscribe<>(key, ref);
+    }
+
+    private byte[] encodeUnsubscribe(Replicator.Unsubscribe<?> unsub) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        SerializationSupport.writePayload(out, 1, system, unsub.key());
+        out.writeString(2, SerializationSupport.serializedActorPath(unsub.subscriber()));
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Replicator.Unsubscribe<ReplicatedData> decodeUnsubscribe(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        Key<ReplicatedData> key = null;
+        String refPath = null;
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> key = (Key<ReplicatedData>) SerializationSupport.readPayload(system, in.readByteArray());
+                case 2 -> refPath = in.readString();
+                default -> in.skipField(tag);
+            }
+        }
+        ActorRef ref = SerializationSupport.resolveActorRef(system, refPath);
+        return new Replicator.Unsubscribe<>(key, ref);
+    }
+
+    private byte[] encodeChanged(Replicator.Changed<?> changed) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        SerializationSupport.writePayload(out, 1, system, changed.key());
+        SerializationSupport.writePayload(out, 2, system, changed.dataValue());
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Replicator.Changed<ReplicatedData> decodeChanged(byte[] bytes) throws IOException {
+        CodedInputStream in = CodedInputStream.newInstance(bytes);
+        Key<ReplicatedData> key = null;
+        ReplicatedData data = null;
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> key = (Key<ReplicatedData>) SerializationSupport.readPayload(system, in.readByteArray());
+                case 2 -> data = (ReplicatedData) SerializationSupport.readPayload(system, in.readByteArray());
+                default -> in.skipField(tag);
+            }
+        }
+        return new Replicator.Changed<>(key, data);
     }
 }

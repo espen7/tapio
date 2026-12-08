@@ -19,7 +19,7 @@ import java.io.Serial;
  *
  * @param <A> 寄存器值类型
  */
-public final class LWWRegisterKey<A> extends Key<LWWRegister<A>> {
+public final class LWWRegisterKey<A> extends Key<LWWRegister<A>> implements ReplicatedDataSerialization {
     @Serial
     private static final long serialVersionUID = 1L;
 
@@ -30,5 +30,10 @@ public final class LWWRegisterKey<A> extends Key<LWWRegister<A>> {
     /** 创建 {@link LWWRegisterKey}。 */
     public static <A> LWWRegisterKey<A> create(String id) {
         return new LWWRegisterKey<>(id);
+    }
+
+    @Override
+    public LWWRegisterKey<A> withId(String newId) {
+        return create(newId);
     }
 }
