@@ -96,7 +96,7 @@ public final class EchoActor extends AbstractActor {
                 .build();
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         try (ActorSystem system = ActorSystem.create("example")) {
             ActorRef echo = system.actorOf(Props.create(EchoActor.class), "echo");
             Object reply = Patterns.ask(echo, "hello", Duration.ofSeconds(1))
@@ -110,6 +110,12 @@ public final class EchoActor extends AbstractActor {
 
 当前仓库从源码构建。首个版本发布后，README 会补充正式的依赖坐标。
 
+## 使用文档
+
+- [中文文档目录](docs/zh-CN/README.md) · [Documentation Index (English)](docs/en/README.md)
+- [`tapio-actor` 快速开始](docs/zh-CN/getting-started.md) · [Getting Started with `tapio-actor`](docs/en/getting-started.md)
+- [Actor 源码移植记录](docs/actor-porting.md)（维护者参考，记录与 Apache Pekko 基线的源码对照关系）
+
 ## 架构
 
 本地 Actor 树从根 guardian（`/`）开始。它的 `/user` 和 `/system` 子 Actor 分别监督应用 Actor 和系统 Actor。根引用还会解析用于临时引用的 `/temp`，以及接收无法投递消息的 `/deadLetters`。
@@ -117,18 +123,18 @@ public final class EchoActor extends AbstractActor {
 `ActorSystem` 和 `ActorContext` 实现 `ActorRefFactory`，支持命名和自动命名的 Actor 创建、本地 ActorSelection 以及异步 stop。通过系统挂载的 Actor 会先缓冲消息，直到 guardian 激活其 mailbox。
 
 ```text
-tapio-actor/
-└── src/main/
-    ├── java/io/github/espen7/tapio/
-    │   ├── actor/       # ActorSystem、ActorRef、生命周期、supervision
-    │   ├── dispatch/    # Dispatcher、Mailbox、Envelope、system message
-    │   ├── event/       # EventStream、LogEvent、默认 logger、SLF4J bridge
-    │   ├── japi/        # Java Creator 和 ReceiveBuilder API
-    │   └── pattern/     # ask 模式
-    └── resources/       # reference.conf 默认配置
+tapio/
+├── tapio-actor/             # 本地 Classic Actor runtime、Dispatcher、Mailbox、EventStream、序列化、交互模式
+├── tapio-coordination/      # 分布式租约 SPI（Lease）
+├── tapio-discovery/         # 服务发现（config、aggregate）
+├── tapio-remote/            # Classic Remoting（Netty 4.2 TCP、Phi Accrual 失效检测、RemoteWatcher）
+├── tapio-cluster/           # Cluster 成员管理、Gossip、可达性矩阵、Split Brain Resolver
+├── tapio-cluster-tools/     # Cluster Singleton（ClusterSingletonManager / ClusterSingletonProxy）
+├── tapio-distributed-data/  # CRDT Replicator（ORSet、LWWRegister、VersionVector）
+└── tapio-cluster-sharding/  # Cluster Sharding（ddata 模式、分配策略、Passivation、remember-entities）
 ```
 
-`tapio-actor` 当前提供本地 runtime。路由、Sharding 和 Kubernetes 发现会围绕同一 Actor 模型作为聚焦模块加入，不要求引入完整 Pekko 生态。
+`tapio-actor` 提供本地 runtime 核心，其余分布式模块围绕同一套 Classic Actor 模型叠加 Remoting、Cluster、Distributed Data、Sharding、Coordination 与 Discovery 能力。
 
 ## 配置与日志
 
@@ -142,11 +148,10 @@ Tapio 只依赖 `slf4j-api`，不捆绑 provider。如需桥接到 SLF4J，请�
 
 ## 路线图
 
-1. 完成本地 Actor runtime 并稳定公开 API。
-2. 添加适用于常见服务和游戏服务器拓扑的路由能力。
-3. 添加集群成员关系和 Kubernetes 发现。
-4. 添加 Cluster Sharding，支持有状态 Actor 横向扩展。
-5. 在真实高并发负载下验证 Java 25 和虚拟线程执行模型。
+1. 完善中英文使用文档（优先 `tapio-actor` 本地核心，随后覆盖 Remoting、Cluster、Sharding 与 Distributed Data）。
+2. 添加基于 Kubernetes 的集群发现与 Bootstrap（对应 `pekko-management`）。
+3. 在真实高并发负载下验证并基准测试 Java 25 与虚拟线程执行模型。
+4. 稳定公开 API 与配置契约，发布首个 Maven 正式版本。
 
 ## 参与贡献
 

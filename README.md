@@ -96,7 +96,7 @@ public final class EchoActor extends AbstractActor {
                 .build();
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         try (ActorSystem system = ActorSystem.create("example")) {
             ActorRef echo = system.actorOf(Props.create(EchoActor.class), "echo");
             Object reply = Patterns.ask(echo, "hello", Duration.ofSeconds(1))
@@ -109,6 +109,12 @@ public final class EchoActor extends AbstractActor {
 ```
 
 The current repository is built from source. Published artifact coordinates will be documented when the first release is available.
+
+## Documentation
+
+- [Documentation Index (English)](docs/en/README.md) · [中文文档目录](docs/zh-CN/README.md)
+- [Getting Started with `tapio-actor`](docs/en/getting-started.md) · [`tapio-actor` 快速开始](docs/zh-CN/getting-started.md)
+- [Actor Source Porting Notes](docs/actor-porting.md) (maintainer reference tracking source mappings against Apache Pekko)
 
 ## Architecture
 
@@ -124,18 +130,18 @@ Java actors use `AbstractActor.ActorContext` and can compose handlers with `Rece
 The `preRestart` hook receives the failed message as an `Optional<Object>`.
 
 ```text
-tapio-actor/
-└── src/main/
-    ├── java/io/github/espen7/tapio/
-    │   ├── actor/       # ActorSystem, ActorRef, lifecycle, supervision
-    │   ├── dispatch/    # Dispatcher, Mailbox, Envelope, system messages
-    │   ├── event/       # EventStream, LogEvent, default loggers, SLF4J bridge
-    │   ├── japi/        # Java Creator and ReceiveBuilder APIs
-    │   └── pattern/     # ask pattern
-    └── resources/       # reference.conf defaults
+tapio/
+├── tapio-actor/             # Local Classic Actor runtime, dispatchers, mailboxes, EventStream, serialization, patterns
+├── tapio-coordination/      # Distributed Lease SPI
+├── tapio-discovery/         # Service Discovery (config, aggregate)
+├── tapio-remote/            # Classic Remoting (Netty 4.2 TCP, Phi Accrual failure detector, RemoteWatcher)
+├── tapio-cluster/           # Cluster membership, gossip, reachability, Split Brain Resolver
+├── tapio-cluster-tools/     # Cluster Singleton (ClusterSingletonManager / ClusterSingletonProxy)
+├── tapio-distributed-data/  # CRDT Replicator (ORSet, LWWRegister, VersionVector)
+└── tapio-cluster-sharding/  # Cluster Sharding (ddata mode, allocation strategies, passivation, remember-entities)
 ```
 
-`tapio-actor` currently provides the local runtime. Routing, sharding, and Kubernetes discovery will be added as focused modules around the same actor model instead of requiring the full Pekko ecosystem.
+`tapio-actor` provides the local runtime core, while the distributed modules layer Remoting, Cluster, Distributed Data, Sharding, Coordination, and Discovery around the same Classic Actor model.
 
 ## Configuration and Logging
 
@@ -149,11 +155,10 @@ Detailed configuration notes and source-level design records are available in [d
 
 ## Roadmap
 
-1. Complete and stabilize the local actor runtime.
-2. Add routing primitives for common service and game-server topologies.
-3. Add cluster membership and Kubernetes discovery.
-4. Add Cluster Sharding for stateful, horizontally scaled actors.
-5. Validate the Java 25 and virtual-thread execution model under representative high-concurrency workloads.
+1. Complete bilingual user documentation (`tapio-actor` first, followed by Remoting, Cluster, Sharding, and Distributed Data).
+2. Add Kubernetes-based cluster discovery and Bootstrap (`pekko-management` equivalent).
+3. Validate and benchmark the Java 25 and virtual-thread execution model under representative high-concurrency workloads.
+4. Stabilize public APIs and configuration, and publish the first Maven release.
 
 ## Contributing
 
