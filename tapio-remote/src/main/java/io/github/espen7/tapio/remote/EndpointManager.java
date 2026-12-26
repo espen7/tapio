@@ -220,6 +220,7 @@ public final class EndpointManager extends AbstractActor
      */
     public static final class EndpointRegistry {
         private final Map<Address, RefuseEntry> addressToRefuseUid = new HashMap<>();
+        private final Map<Address, RefuseEntry> addressToStaleUid = new HashMap<>();
         private final Map<Address, EndpointPolicy> addressToWritable = new HashMap<>();
         private final Map<ActorRef, Address> writableToAddress = new HashMap<>();
         private final Map<Address, ReadOnlyEntry> addressToReadonly = new HashMap<>();
@@ -251,6 +252,26 @@ public final class EndpointManager extends AbstractActor
         /** 记录需拒绝的远端 UID 及保留期限。 */
         public void registerWritableEndpointRefuseUid(Address remoteAddress, long refuseUid, Duration duration) {
             addressToRefuseUid.put(remoteAddress, new RefuseEntry(refuseUid, System.nanoTime() + duration.toNanos()));
+            RefuseEntry stale = addressToStaleUid.get(remoteAddress);
+            if (stale != null && stale.uid() == refuseUid) {
+                addressToStaleUid.remove(remoteAddress);
+            }
+        }
+
+        /** 记录被新 UID 取代的过期远端 UID，不覆盖显式隔离记录。 */
+        public void registerStaleUid(Address remoteAddress, long staleUid, Duration duration) {
+            if (!isQuarantined(remoteAddress, staleUid)) {
+                addressToStaleUid.put(remoteAddress, new RefuseEntry(staleUid, System.nanoTime() + duration.toNanos()));
+            }
+        }
+
+        /** 判断指定地址与 UID 是否为已被新 incarnation 取代的过期 UID。 */
+        public boolean isStaleUid(Address address, long uid) {
+            if (isQuarantined(address, uid)) {
+                return false;
+            }
+            RefuseEntry entry = addressToStaleUid.get(address);
+            return entry != null && entry.uid() == uid;
         }
 
         /** 注册只读端点。 */
@@ -336,6 +357,10 @@ public final class EndpointManager extends AbstractActor
             long deadline = System.nanoTime() + quarantineDuration.toNanos();
             addressToWritable.put(address, new Quarantined(uid, deadline));
             addressToRefuseUid.put(address, new RefuseEntry(uid, deadline));
+            RefuseEntry stale = addressToStaleUid.get(address);
+            if (stale != null && stale.uid() == uid) {
+                addressToStaleUid.remove(address);
+            }
         }
 
         public void removePolicy(Address address) {
@@ -349,7 +374,7 @@ public final class EndpointManager extends AbstractActor
             return all;
         }
 
-        /** 清理已到期的 Gated、Quarantined 与拒收 UID 记录。 */
+        /** 清理已到期的 Gated、Quarantined、拒收 UID 与过期 UID 记录。 */
         public void prune() {
             addressToWritable.entrySet().removeIf(entry -> switch (entry.getValue()) {
                 case Gated g -> g.isOverdue();
@@ -357,6 +382,7 @@ public final class EndpointManager extends AbstractActor
                 case Pass ignored -> false;
             });
             addressToRefuseUid.entrySet().removeIf(entry -> !entry.getValue().hasTimeLeft());
+            addressToStaleUid.entrySet().removeIf(entry -> !entry.getValue().hasTimeLeft());
         }
     }
 
@@ -591,6 +617,10 @@ public final class EndpointManager extends AbstractActor
                     Optional<EndpointPolicy> policy = endpoints.writableEndpointWithPolicyFor(remoteAddr);
                     if (policy.isPresent() && policy.get() instanceof Pass(ActorRef ep, Optional<Long> ignored)) {
                         if (refuseUidOpt.isPresent() && refuseUidOpt.get() == g.uid()) {
+                            TapioProtocolHandle pending = pendingReadHandoffs.remove(ep);
+                            if (pending != null) {
+                                pending.disassociate(AssociationHandle.Quarantined.INSTANCE, log);
+                            }
                             endpoints.markAsQuarantined(remoteAddr, g.uid(), settings.QuarantineDuration);
                             eventPublisher.notifyListeners(new QuarantinedEvent(remoteAddr, g.uid()));
                             getContext().stop(ep);
@@ -772,9 +802,23 @@ public final class EndpointManager extends AbstractActor
             return;
         }
         Address remoteAddr = canonicalAddress(handle.remoteAddress());
+        long inboundUid = handle.handshakeInfo().uid();
+        if (endpoints.isQuarantined(remoteAddr, inboundUid)) {
+            handle.disassociate(AssociationHandle.Quarantined.INSTANCE, log);
+            return;
+        }
+        if (endpoints.isStaleUid(remoteAddr, inboundUid)) {
+            log.info("Rejecting inbound association from [{}] with stale UID [{}]", remoteAddr, inboundUid);
+            handle.disassociate(AssociationHandle.Unknown.INSTANCE, log);
+            return;
+        }
         Optional<EndpointRegistry.ReadOnlyEntry> ro = endpoints.readOnlyEndpointFor(remoteAddr);
         if (ro.isPresent()) {
             ActorRef endpoint = ro.get().endpoint();
+            long existingRoUid = ro.get().uid();
+            if (existingRoUid != inboundUid) {
+                endpoints.registerStaleUid(remoteAddr, existingRoUid, settings.QuarantineDuration);
+            }
             TapioProtocolHandle previousPending = pendingReadHandoffs.get(endpoint);
             if (previousPending != null) {
                 previousPending.disassociate("the existing readOnly association was replaced by a new incoming one", log);
@@ -793,11 +837,6 @@ public final class EndpointManager extends AbstractActor
             return;
         }
 
-        if (endpoints.isQuarantined(remoteAddr, handle.handshakeInfo().uid())) {
-            handle.disassociate(AssociationHandle.Quarantined.INSTANCE, log);
-            return;
-        }
-
         Optional<EndpointPolicy> policy = endpoints.writableEndpointWithPolicyFor(remoteAddr);
         if (policy.isPresent() && policy.get() instanceof Pass(ActorRef ep, Optional<Long> uidOpt)) {
             if (uidOpt.isEmpty()) {
@@ -807,7 +846,7 @@ public final class EndpointManager extends AbstractActor
                 } else {
                     createAndRegisterEndpoint(handle);
                 }
-            } else if (handle.handshakeInfo().uid() == uidOpt.get()) {
+            } else if (inboundUid == uidOpt.get()) {
                 TapioProtocolHandle previousPending = pendingReadHandoffs.get(ep);
                 if (previousPending != null) {
                     previousPending.disassociate("the existing writable association was replaced by a new incoming one", log);
@@ -819,7 +858,7 @@ public final class EndpointManager extends AbstractActor
                 getContext().stop(ep);
                 endpoints.unregisterEndpoint(ep);
                 pendingReadHandoffs.remove(ep);
-                endpoints.markAsQuarantined(remoteAddr, uidOpt.get(), settings.QuarantineDuration);
+                endpoints.registerStaleUid(remoteAddr, uidOpt.get(), settings.QuarantineDuration);
                 createAndRegisterEndpoint(handle);
             }
         } else {

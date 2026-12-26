@@ -31,5 +31,5 @@ Tapio 是一个基于 Java 25 的轻量级 Classic Actor 平台。本目录提�
 
 ## 维护者参考
 
-- [Actor 源码移植记录](../actor-porting.md)：记录与 Apache Pekko 基线（commit `d7e421a2d03c1e5d8f52efa33c1137308dd8963e`）的源码映射、Java 适配说明与测试对账状态。该文档面向贡献者与维护者，而非应用使用手册。
+- [Actor 源码移植记录](../actor-porting.md)：记录与 Apache Pekko 基线（commit `2119e6719a5f2e98878ec4bab3faea247c8a64bb`）的源码映射、Java 适配说明与测试对账状态。该文档面向贡献者与维护者，而非应用使用手册。
 - 仓库总览见 [中文 README](../../README.zh-CN.md) 与 [English README](../../README.md)。

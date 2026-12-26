@@ -148,6 +148,23 @@ public final class Shard extends AbstractLoggingActorWithTimers
     private record PassivationStopTimeout(String entityId) implements NoSerializationVerificationNeeded {
     }
 
+    private record PassivationStopTimeoutForEntity(String entityId, ActorRef ref)
+            implements NoSerializationVerificationNeeded {
+    }
+
+    static Optional<Duration> parsePassivationStopTimeout(Config config, String path) {
+        String raw = config.getString(path).trim().toLowerCase(Locale.ROOT);
+        if ("off".equals(raw) || "none".equals(raw)) {
+            return Optional.empty();
+        }
+        Duration timeout = config.getDuration(path);
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException(
+                    "'" + path + "' must be greater than zero, or 'off'/'none' to disable (was [" + timeout + "])");
+        }
+        return Optional.of(timeout);
+    }
+
     private record RememberEntityStoreCrashed(ActorRef store) {
     }
 
@@ -600,12 +617,7 @@ public final class Shard extends AbstractLoggingActorWithTimers
         this.entities = new Entities(log(), settings.rememberEntities(), verboseDebug, failOnInvalidStateTransition);
 
         String stopTimeoutPath = "tapio.cluster.sharding.passivation.stop-timeout";
-        String stopTimeoutRaw = config.getString(stopTimeoutPath).trim().toLowerCase(Locale.ROOT);
-        if ("off".equals(stopTimeoutRaw) || "none".equals(stopTimeoutRaw)) {
-            this.passivationStopTimeout = Optional.empty();
-        } else {
-            this.passivationStopTimeout = Optional.of(config.getDuration(stopTimeoutPath));
-        }
+        this.passivationStopTimeout = parsePassivationStopTimeout(config, stopTimeoutPath);
 
         this.passivationStrategy = EntityPassivationStrategy.create(settings);
         Duration interval = passivationStrategy.interval();
@@ -843,6 +855,8 @@ public final class Shard extends AbstractLoggingActorWithTimers
                 })
                 .match(ShardRegion.Passivate.class, p -> passivate(getSender(), p.stopMessage()))
                 .match(PassivateIntervalTick.class, ignored -> passivateEntitiesAfterInterval())
+                .match(PassivationStopTimeoutForEntity.class,
+                        pst -> passivationStopTimedOut(pst.entityId(), pst.ref()))
                 .match(PassivationStopTimeout.class, pst -> passivationStopTimedOut(pst.entityId()))
                 .match(ShardQuery.class, this::receiveShardQuery)
                 .match(LeaseLost.class, this::receiveLeaseLost)
@@ -916,6 +930,8 @@ public final class Shard extends AbstractLoggingActorWithTimers
                     }
                     passivate(getSender(), p.stopMessage());
                 })
+                .match(PassivationStopTimeoutForEntity.class,
+                        pst -> passivationStopTimedOut(pst.entityId(), pst.ref()))
                 .match(PassivationStopTimeout.class, pst -> passivationStopTimedOut(pst.entityId()))
                 .match(ShardQuery.class, this::receiveShardQuery)
                 .match(PassivateIntervalTick.class, ignored -> stash())
@@ -1051,9 +1067,16 @@ public final class Shard extends AbstractLoggingActorWithTimers
         }
     }
 
+    private void cancelPendingRestart(String entityId, EntityState previous) {
+        if (previous == WaitingForRestart.INSTANCE) {
+            getTimers().cancel(new RestartTerminatedEntity(entityId));
+        }
+    }
+
     private void startRememberedOrWaitingEntity(String entityId, EntityState state, Optional<ActorRef> ackTo) {
         log().debug("{}: Request to start entity [{}] (in state [{}])", typeName, entityId, state);
         getOrCreateEntity(entityId);
+        cancelPendingRestart(entityId, state);
         ackTo.ifPresent(target -> target.tell(new ShardRegion.StartEntityAck(entityId, shardId), getSelf()));
     }
 
@@ -1113,13 +1136,60 @@ public final class Shard extends AbstractLoggingActorWithTimers
                             settings.tuningParameters().handOffTimeout()),
                     "HandOffStopper"));
             this.handOffStopper = Optional.of(stopper);
-            getContext().become(receiveBuilder()
-                    .match(Terminated.class, t -> receiveTerminated(t.actor()))
-                    .build());
+            getContext().become(awaitingHandOffStopper(replyTo, Set.of()));
         } else {
             replyTo.tell(new ShardCoordinator.Internal.ShardStopped(shardId), getSelf());
             getContext().stop(getSelf());
         }
+    }
+
+    private void replyShardStopped(ActorRef primaryReplyTo, Set<ActorRef> additionalReplyTo) {
+        primaryReplyTo.tell(new ShardCoordinator.Internal.ShardStopped(shardId), getSelf());
+        for (ActorRef ref : additionalReplyTo) {
+            ref.tell(new ShardCoordinator.Internal.ShardStopped(shardId), getSelf());
+        }
+    }
+
+    private Receive awaitingHandOffStopper(ActorRef primaryReplyTo, Set<ActorRef> additionalReplyTo) {
+        return receiveBuilder()
+                .match(Terminated.class, t -> {
+                    if (handOffStopper.isPresent() && handOffStopper.get().equals(t.actor())) {
+                        for (ActorRef ref : additionalReplyTo) {
+                            ref.tell(new ShardCoordinator.Internal.ShardStopped(shardId), getSelf());
+                        }
+                        getContext().stop(getSelf());
+                    }
+                })
+                .match(ShardCoordinator.Internal.HandOff.class, h -> shardId.equals(h.shard()), h -> {
+                    ActorRef replyTo = getSender();
+                    if (!replyTo.equals(primaryReplyTo) && !additionalReplyTo.contains(replyTo)) {
+                        log().debug("{}: HandOff shard [{}] received during existing handOff from [{}]",
+                                typeName, shardId, replyTo);
+                        Set<ActorRef> next = new HashSet<>(additionalReplyTo);
+                        next.add(replyTo);
+                        getContext().become(awaitingHandOffStopper(primaryReplyTo, Set.copyOf(next)));
+                    }
+                })
+                .match(LeaseLost.class, ll -> {
+                    replyShardStopped(primaryReplyTo, additionalReplyTo);
+                    receiveLeaseLost(ll);
+                })
+                .match(ClusterEvent.MemberEvent.class, me -> {
+                    receiveMemberEvent(me);
+                    if (preparingForShutdown) {
+                        log().info("{}: Shard [{}] preparing for shutdown while handing off. Stopping right away.",
+                                typeName, shardId);
+                        replyShardStopped(primaryReplyTo, additionalReplyTo);
+                        getContext().stop(getSelf());
+                    }
+                })
+                .match(PassivationStopTimeoutForEntity.class, ignored -> {
+                })
+                .match(PassivationStopTimeout.class, ignored -> {
+                })
+                .match(PassivateIntervalTick.class, ignored -> {
+                })
+                .build();
     }
 
     private void handOffWhileInitializing(ActorRef replyTo) {
@@ -1284,17 +1354,25 @@ public final class Shard extends AbstractLoggingActorWithTimers
                 log().debug("{}: Passivation started for [{}]", typeName, id);
             }
             entities.entityPassivating(id);
+            passivationStrategy.entityTerminated(id);
             entity.tell(stopMessage, getSelf());
-            passivationStopTimeout.ifPresent(timeout -> {
-                PassivationStopTimeout msg = new PassivationStopTimeout(id);
-                getTimers().startSingleTimer(msg, msg, timeout);
-            });
+            passivationStopTimeout.ifPresent(timeout -> getTimers().startSingleTimer(
+                    new PassivationStopTimeout(id),
+                    new PassivationStopTimeoutForEntity(id, entity),
+                    timeout));
         }
     }
 
     private void passivationStopTimedOut(String entityId) {
         EntityState state = entities.entityState(entityId);
         if (state instanceof Passivating p) {
+            passivationStopTimedOut(entityId, p.ref());
+        }
+    }
+
+    private void passivationStopTimedOut(String entityId, ActorRef targetRef) {
+        EntityState state = entities.entityState(entityId);
+        if (state instanceof Passivating p && p.ref().equals(targetRef)) {
             log().warning(
                     "{}: Entity [{}] did not stop within [{}] after being sent its stop message for passivation, stopping it",
                     typeName,
@@ -1312,7 +1390,9 @@ public final class Shard extends AbstractLoggingActorWithTimers
         if (!entitiesToPassivate.isEmpty()) {
             List<ActorRef> refsToPassivate = new ArrayList<>();
             for (String entityId : entitiesToPassivate) {
-                entities.entity(entityId).ifPresent(refsToPassivate::add);
+                if (entities.entityState(entityId) instanceof Active active) {
+                    refsToPassivate.add(active.ref());
+                }
             }
             if (!refsToPassivate.isEmpty()) {
                 log().debug("{}: Passivating [{}] entities", typeName, refsToPassivate.size());
@@ -1357,7 +1437,9 @@ public final class Shard extends AbstractLoggingActorWithTimers
                 if (verboseDebug) {
                     log().debug("{}: StartEntity({}) from [{}], adding to batch", typeName, se.entityId(), snd);
                 }
+                EntityState previous = entities.entityState(entityId);
                 entities.rememberingStart(entityId, Optional.of(snd));
+                cancelPendingRestart(entityId, previous);
             } else {
                 if (verboseDebug) {
                     log().debug("{}: StartEntity({}) from [{}], starting", typeName, se.entityId(), snd);
@@ -1414,7 +1496,9 @@ public final class Shard extends AbstractLoggingActorWithTimers
             log().debug("{}: Delivering message of type [{}] to [{}] (starting because [{}])",
                     typeName, payload.getClass().getName(), entityId, state);
         }
-        getOrCreateEntity(entityId).tell(payload, snd);
+        ActorRef ref = getOrCreateEntity(entityId);
+        cancelPendingRestart(entityId, state);
+        ref.tell(payload, snd);
     }
 
     private ActorRef getOrCreateEntity(String id) {

@@ -37,6 +37,8 @@ import java.util.NavigableSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 /**
  * 在集群中最老的匹配节点上托管唯一单例 Actor，并通过 HandOver 握手协议在主节点迁移时确保旧单例先停止再启动新单例。
@@ -72,6 +74,7 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
         START,
         YOUNGER,
         BECOMING_OLDEST,
+        ACQUIRING_LEASE,
         OLDEST,
         WAS_OLDEST,
         HANDING_OVER,
@@ -86,15 +89,23 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
         INSTANCE
     }
 
-    private record AcquireLeaseResult(boolean acquired) {
+    private record AcquireLeaseCompleted(long attempt, boolean acquired, Throwable failure) {
     }
 
-    private enum RetryAcquireLeaseTick {
+    private enum LeaseRetry {
         INSTANCE
     }
 
-    private record LeaseLost(Optional<Throwable> reason) {
+    private record AcquiredLeaseLost(long attempt, Optional<Throwable> reason) {
     }
+
+    private record PendingLeaseReleasesCompleted(long id) {
+    }
+
+    private record LeaseReleaseFinished(CompletionStage<Boolean> stage, Throwable error) {
+    }
+
+    private static final long NO_LEASE_ACQUIRE_ATTEMPT = 0L;
 
     private static final Comparator<Member> AGE_ORDERING = (a, b) -> {
         if (a.uniqueAddress().equals(b.uniqueAddress())) return 0;
@@ -111,6 +122,7 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
     private final Lease lease;
     private final LeaseUsageSettings leaseUsageSettings;
     private final Set<ActorRef> handOverTo = new HashSet<>();
+    private final Set<CompletionStage<Boolean>> pendingLeaseReleases = new HashSet<>();
 
     private State state = State.START;
     private ActorRef singleton;
@@ -119,8 +131,15 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
     private Member previousOldest;
     private Member newOldest;
     private Cancellable retryTask;
-    private boolean acquiringLease = false;
+    private Cancellable leaseRetryTask;
+    private boolean leaseRequestInProgress = false;
+    private boolean waitingForLeaseReleases = false;
     private boolean holdingLease = false;
+    private long leaseAcquireAttempt = NO_LEASE_ACQUIRE_ATTEMPT;
+    private long nextLeaseAcquireAttempt = 1L;
+    private long nextPendingReleasesId = 1L;
+    private long activePendingReleasesId = 0L;
+    private CompletionStage<Boolean> leaseAcquireInProgress;
 
     /**
      * 创建 {@link ClusterSingletonManager} 的 {@link Props}。
@@ -164,10 +183,10 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
     public void postStop() throws Exception {
         super.postStop();
         cancelRetry();
+        cancelLeaseRetry();
         cluster.unsubscribe(getSelf());
-        if (lease != null && holdingLease) {
-            lease.release();
-            holdingLease = false;
+        if (lease != null && (holdingLease || leaseAcquireInProgress != null)) {
+            releaseLease();
         }
     }
 
@@ -190,9 +209,11 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
                 .match(TakeOverFromMe.class, ignored -> onTakeOverFromMe(getSender()))
                 .match(HandOverRetryTick.class, ignored -> sendHandOverToMe())
                 .match(TakeOverRetryTick.class, ignored -> sendTakeOverFromMe())
-                .match(AcquireLeaseResult.class, this::onAcquireLeaseResult)
-                .match(RetryAcquireLeaseTick.class, ignored -> tryStartOldest())
-                .match(LeaseLost.class, this::onLeaseLost)
+                .match(AcquireLeaseCompleted.class, this::onAcquireLeaseCompleted)
+                .match(LeaseRetry.class, ignored -> onLeaseRetry())
+                .match(PendingLeaseReleasesCompleted.class, this::onPendingLeaseReleasesCompleted)
+                .match(LeaseReleaseFinished.class, this::onLeaseReleaseFinished)
+                .match(AcquiredLeaseLost.class, this::onLeaseLost)
                 .match(Terminated.class, this::onTerminated)
                 .build();
     }
@@ -270,7 +291,7 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
             case OLDEST -> {
                 if (!selfIsOldest) {
                     newOldest = currentOldest;
-                    state = State.WAS_OLDEST;
+                    transitionTo(State.WAS_OLDEST);
                     sendTakeOverFromMe();
                     scheduleTakeOverRetry();
                 }
@@ -279,7 +300,20 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
                 if (!selfIsOldest) {
                     cancelRetry();
                     previousOldest = currentOldest;
-                    state = State.YOUNGER;
+                    transitionTo(State.YOUNGER);
+                }
+            }
+            case ACQUIRING_LEASE -> {
+                if (!selfIsOldest) {
+                    if (singleton != null) {
+                        newOldest = currentOldest;
+                        transitionTo(State.WAS_OLDEST);
+                        sendTakeOverFromMe();
+                        scheduleTakeOverRetry();
+                    } else {
+                        previousOldest = currentOldest;
+                        transitionTo(State.YOUNGER);
+                    }
                 }
             }
             case WAS_OLDEST -> newOldest = currentOldest;
@@ -287,13 +321,35 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
         }
     }
 
+    private void transitionTo(State next) {
+        State prev = this.state;
+        if (prev == next) {
+            return;
+        }
+        if (prev == State.ACQUIRING_LEASE && next != State.ACQUIRING_LEASE) {
+            cancelLeaseRetry();
+            waitingForLeaseReleases = false;
+            activePendingReleasesId = 0L;
+            if (next != State.OLDEST && leaseRequestInProgress) {
+                log().info("Releasing lease once acquire in progress completed as leaving AcquiringLease going to [{}]",
+                        next);
+                releaseLeaseIfAcquired();
+            }
+        }
+        if (prev == State.OLDEST && next != State.OLDEST && lease != null && holdingLease) {
+            log().info("Releasing lease as leaving Oldest");
+            releaseLease();
+        }
+        this.state = next;
+    }
+
     private void onHandOverToMe(ActorRef sender) {
         switch (state) {
-            case OLDEST, WAS_OLDEST -> {
+            case OLDEST, WAS_OLDEST, ACQUIRING_LEASE -> {
                 cancelRetry();
                 handOverTo.add(sender);
                 sender.tell(HandOverInProgress.INSTANCE, getSelf());
-                state = State.HANDING_OVER;
+                transitionTo(State.HANDING_OVER);
                 if (singleton != null) {
                     log().info("Stopping singleton actor [{}] for hand-over to [{}]",
                             singleton.path(), sender.path().address());
@@ -341,11 +397,12 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
         log().info("Singleton actor [{}] was terminated", singleton.path());
         singleton = null;
         if (lease != null && holdingLease) {
-            lease.release();
-            holdingLease = false;
+            releaseLease();
         }
         if (state == State.HANDING_OVER) {
             finishHandOver();
+        } else if (state == State.ACQUIRING_LEASE && !leaseRequestInProgress) {
+            tryAcquireLease();
         }
     }
 
@@ -354,7 +411,7 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
             peer.tell(HandOverDone.INSTANCE, getSelf());
         }
         handOverTo.clear();
-        state = selfExited ? State.END : State.YOUNGER;
+        transitionTo(selfExited ? State.END : State.YOUNGER);
     }
 
     private void tryStartOldest() {
@@ -362,61 +419,157 @@ public final class ClusterSingletonManager extends AbstractLoggingActor
             return;
         }
         if (lease != null && !holdingLease) {
-            acquireLease();
+            transitionTo(State.ACQUIRING_LEASE);
+            tryAcquireLease();
             return;
         }
-        state = State.OLDEST;
+        transitionTo(State.OLDEST);
         log().info("Singleton manager starting singleton actor [{}]",
                 getSelf().path().child(settings.singletonName()));
         singleton = getContext().actorOf(singletonProps, settings.singletonName());
         getContext().watch(singleton);
     }
 
-    private void acquireLease() {
-        if (acquiringLease) {
+    private void tryAcquireLease() {
+        if (lease == null || state != State.ACQUIRING_LEASE || leaseRequestInProgress) {
             return;
         }
-        acquiringLease = true;
+        if (!pendingLeaseReleases.isEmpty()) {
+            if (!waitingForLeaseReleases) {
+                waitingForLeaseReleases = true;
+                leaseRequestInProgress = true;
+                long id = nextPendingReleasesId++;
+                activePendingReleasesId = id;
+                ActorRef self = getSelf();
+                CompletableFuture<?>[] all = pendingLeaseReleases.stream()
+                        .map(stage -> stage.toCompletableFuture().exceptionally(ignored -> Boolean.FALSE))
+                        .toArray(CompletableFuture[]::new);
+                CompletableFuture.allOf(all).whenComplete(
+                        (ignored, err) -> self.tell(new PendingLeaseReleasesCompleted(id), ActorRef.noSender));
+            }
+            return;
+        }
+        long attempt = nextLeaseAcquireAttempt++;
+        leaseAcquireAttempt = attempt;
+        leaseRequestInProgress = true;
         ActorRef self = getSelf();
-        lease.acquire(reason -> self.tell(new LeaseLost(reason), ActorRef.noSender))
-                .whenComplete((acquired, err) -> {
-                    boolean ok = err == null && Boolean.TRUE.equals(acquired);
-                    if (err != null) {
-                        log().warning("Failed to acquire singleton lease [{}]: {}",
-                                lease.getSettings().leaseName(), err.getMessage());
-                    }
-                    self.tell(new AcquireLeaseResult(ok), ActorRef.noSender);
-                });
+        CompletionStage<Boolean> acquireFuture = lease.acquire(
+                reason -> self.tell(new AcquiredLeaseLost(attempt, reason), ActorRef.noSender));
+        this.leaseAcquireInProgress = acquireFuture;
+        acquireFuture.whenComplete((acquired, err) -> {
+            boolean ok = err == null && Boolean.TRUE.equals(acquired);
+            self.tell(new AcquireLeaseCompleted(attempt, ok, err), ActorRef.noSender);
+        });
     }
 
-    private void onAcquireLeaseResult(AcquireLeaseResult result) {
-        acquiringLease = false;
+    private void onPendingLeaseReleasesCompleted(PendingLeaseReleasesCompleted msg) {
+        if (activePendingReleasesId != msg.id()) {
+            return;
+        }
+        activePendingReleasesId = 0L;
+        waitingForLeaseReleases = false;
+        leaseRequestInProgress = false;
+        if (state == State.ACQUIRING_LEASE && singleton == null) {
+            tryAcquireLease();
+        }
+    }
+
+    private void onAcquireLeaseCompleted(AcquireLeaseCompleted result) {
+        if (state != State.ACQUIRING_LEASE || result.attempt() != leaseAcquireAttempt) {
+            log().debug("Ignoring result [{}] of abandoned lease acquire in [{}]", result.acquired(), state);
+            return;
+        }
+        leaseRequestInProgress = false;
+        leaseAcquireInProgress = null;
+        if (result.failure() != null) {
+            log().warning("Failed to acquire singleton lease [{}]: {}",
+                    lease.getSettings().leaseName(), result.failure().getMessage());
+        }
         if (result.acquired()) {
-            if (state != State.BECOMING_OLDEST && state != State.OLDEST) {
-                if (lease != null) {
-                    lease.release();
-                }
-                return;
-            }
             holdingLease = true;
             tryStartOldest();
         } else {
-            getContext().system().scheduler().scheduleOnce(
-                    leaseUsageSettings.getLeaseRetryInterval(),
-                    getSelf(),
-                    RetryAcquireLeaseTick.INSTANCE,
-                    getContext().dispatcher(),
-                    getSelf());
+            leaseAcquireAttempt = NO_LEASE_ACQUIRE_ATTEMPT;
+            scheduleLeaseRetry();
         }
     }
 
-    private void onLeaseLost(LeaseLost lost) {
-        holdingLease = false;
-        log().warning("Singleton lease [{}] lost: {}",
-                lease.getSettings().leaseName(),
+    private void onLeaseRetry() {
+        leaseRetryTask = null;
+        if (state == State.ACQUIRING_LEASE && !leaseRequestInProgress && singleton == null) {
+            tryAcquireLease();
+        } else {
+            log().debug("Ignoring lease retry, as lease acquire is in progress or old singleton has not terminated");
+        }
+    }
+
+    private void onLeaseLost(AcquiredLeaseLost lost) {
+        if (state != State.OLDEST || lost.attempt() != leaseAcquireAttempt) {
+            log().debug("Ignoring loss of lease of earlier acquire [{}] in [{}]", lost.attempt(), state);
+            return;
+        }
+        log().warning("Lease has been lost. Reason: {}. Terminating singleton and trying to re-acquire lease",
                 lost.reason().map(Throwable::getMessage).orElse("unknown"));
+        holdingLease = false;
         if (singleton != null) {
             singleton.tell(terminationMessage, getSelf());
+            transitionTo(State.ACQUIRING_LEASE);
+        } else {
+            transitionTo(State.ACQUIRING_LEASE);
+            getSelf().tell(LeaseRetry.INSTANCE, getSelf());
+        }
+    }
+
+    private void releaseLease() {
+        holdingLease = false;
+        leaseAcquireInProgress = null;
+        leaseAcquireAttempt = NO_LEASE_ACQUIRE_ATTEMPT;
+        trackRelease(lease.release());
+    }
+
+    private void releaseLeaseIfAcquired() {
+        CompletionStage<Boolean> inProgress = this.leaseAcquireInProgress;
+        this.leaseAcquireInProgress = null;
+        this.leaseRequestInProgress = false;
+        this.leaseAcquireAttempt = NO_LEASE_ACQUIRE_ATTEMPT;
+        if (inProgress != null) {
+            CompletionStage<Boolean> releaseStage = inProgress.thenCompose(acquired ->
+                    Boolean.TRUE.equals(acquired)
+                            ? lease.release()
+                            : CompletableFuture.completedFuture(Boolean.FALSE));
+            trackRelease(releaseStage);
+        }
+    }
+
+    private void trackRelease(CompletionStage<Boolean> releaseStage) {
+        pendingLeaseReleases.add(releaseStage);
+        ActorRef self = getSelf();
+        releaseStage.whenComplete((ignored, err) ->
+                self.tell(new LeaseReleaseFinished(releaseStage, err), ActorRef.noSender));
+    }
+
+    private void onLeaseReleaseFinished(LeaseReleaseFinished finished) {
+        if (finished.error() != null) {
+            log().warning("Failed to release singleton lease [{}]: {}",
+                    lease.getSettings().leaseName(), finished.error().getMessage());
+        }
+        pendingLeaseReleases.remove(finished.stage());
+    }
+
+    private void scheduleLeaseRetry() {
+        cancelLeaseRetry();
+        leaseRetryTask = getContext().system().scheduler().scheduleOnce(
+                leaseUsageSettings.getLeaseRetryInterval(),
+                getSelf(),
+                LeaseRetry.INSTANCE,
+                getContext().dispatcher(),
+                getSelf());
+    }
+
+    private void cancelLeaseRetry() {
+        if (leaseRetryTask != null) {
+            leaseRetryTask.cancel();
+            leaseRetryTask = null;
         }
     }
 

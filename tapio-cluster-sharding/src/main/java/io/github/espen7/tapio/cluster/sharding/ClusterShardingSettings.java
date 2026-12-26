@@ -86,6 +86,9 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
                         "Unknown 'entity-recovery-strategy' [" + entityRecoveryStrategy
                                 + "], valid values are 'all' or 'constant'");
             }
+            if (bufferSize <= 0) {
+                throw new IllegalArgumentException("'buffer-size' must be greater than 0, was [" + bufferSize + "]");
+            }
         }
     }
 

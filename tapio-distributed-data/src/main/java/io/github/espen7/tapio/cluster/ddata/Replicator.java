@@ -612,24 +612,27 @@ public final class Replicator extends AbstractLoggingActor
 
                 VersionVector cleanedDV = this.deltaVersions;
                 VersionVector cleanedOtherDV = other.deltaVersions;
-                for (UniqueAddress removedNode : filteredMergedPruning.keySet()) {
+                for (UniqueAddress removedNode : mergedPruning.keySet()) {
                     cleanedDV = cleanedDV.pruningCleanup(removedNode);
                     cleanedOtherDV = cleanedOtherDV.pruningCleanup(removedNode);
                 }
                 VersionVector mergedDeltaVersions = cleanedDV.merge(cleanedOtherDV);
 
                 DataEnvelope base = new DataEnvelope(
-                        cleaned(this.data, filteredMergedPruning),
+                        cleaned(this.data, mergedPruning),
                         filteredMergedPruning,
                         mergedDeltaVersions);
-                return base.merge(other.data);
+                return base.mergeCleaned(cleaned(other.data, mergedPruning));
             }
 
             public DataEnvelope merge(ReplicatedData otherData) {
                 if (otherData == DeletedData.INSTANCE) {
                     return DELETED_ENVELOPE;
                 }
-                ReplicatedData cleanedOther = cleaned(otherData, pruning);
+                return mergeCleaned(cleaned(otherData, pruning));
+            }
+
+            private DataEnvelope mergeCleaned(ReplicatedData cleanedOther) {
                 ReplicatedData mergedData;
                 if (cleanedOther instanceof ReplicatedDelta delta) {
                     if (this.data instanceof DeltaReplicatedData drd) {
@@ -648,20 +651,108 @@ public final class Replicator extends AbstractLoggingActor
                 return new DataEnvelope(mergedData, pruning, deltaVersions);
             }
 
+            boolean hasPruningPerformed() {
+                if (pruning.isEmpty()) {
+                    return false;
+                }
+                for (PruningState ps : pruning.values()) {
+                    if (ps instanceof PruningState.PruningPerformed) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            ReplicatedDelta cleanDelta(ReplicatedDelta d) {
+                if (pruning.isEmpty()) {
+                    return d;
+                }
+                return (ReplicatedDelta) cleaned(d, pruning);
+            }
+
+            DataEnvelope cleanedIfNeeded() {
+                if (pruning.isEmpty() || data == DeletedData.INSTANCE) {
+                    return this;
+                }
+                long currentTime = System.currentTimeMillis();
+                Map<UniqueAddress, PruningState> filteredPruning = new HashMap<>();
+                boolean removedObsolete = false;
+                for (Map.Entry<UniqueAddress, PruningState> e : pruning.entrySet()) {
+                    PruningState ps = e.getValue();
+                    if (ps instanceof PruningState.PruningPerformed p && p.isObsolete(currentTime)) {
+                        removedObsolete = true;
+                    } else {
+                        filteredPruning.put(e.getKey(), ps);
+                    }
+                }
+                VersionVector cleanedDV = deltaVersions;
+                for (UniqueAddress removedNode : pruning.keySet()) {
+                    cleanedDV = cleanedDV.pruningCleanup(removedNode);
+                }
+                ReplicatedData cleanedData = cleaned(data, pruning);
+                if (!removedObsolete && cleanedData == data && cleanedDV.equals(deltaVersions)) {
+                    return this;
+                }
+                return new DataEnvelope(cleanedData, filteredPruning, cleanedDV);
+            }
+
             private static ReplicatedData cleaned(ReplicatedData c, Map<UniqueAddress, PruningState> p) {
                 ReplicatedData acc = c;
                 if (p.isEmpty()) {
                     return acc;
                 }
                 for (Map.Entry<UniqueAddress, PruningState> e : p.entrySet()) {
-                    if (acc instanceof RemovedNodePruning rnp && e.getValue() instanceof PruningState.PruningPerformed) {
-                        UniqueAddress removed = e.getKey();
-                        if (rnp.needPruningFrom(removed)) {
-                            acc = rnp.pruningCleanup(removed);
-                        }
+                    if (e.getValue() instanceof PruningState.PruningPerformed) {
+                        acc = cleanRemovedNode(acc, e.getKey());
                     }
                 }
                 return acc;
+            }
+
+            private static ReplicatedData cleanRemovedNode(ReplicatedData data, UniqueAddress removed) {
+                if (data instanceof RemovedNodePruning rnp) {
+                    return rnp.needPruningFrom(removed) ? rnp.pruningCleanup(removed) : rnp;
+                }
+                if (data instanceof ORSet.DeltaOp deltaOp) {
+                    return cleanORSetDelta(deltaOp, removed);
+                }
+                return data;
+            }
+
+            @SuppressWarnings("unchecked")
+            private static ORSet.DeltaOp cleanORSetDelta(ORSet.DeltaOp delta, UniqueAddress removed) {
+                if (delta instanceof ORSet.AddDeltaOp<?> addOp) {
+                    ORSet<Object> u = (ORSet<Object>) addOp.underlying();
+                    return u.needPruningFrom(removed) ? new ORSet.AddDeltaOp<>(u.pruningCleanup(removed)) : addOp;
+                }
+                if (delta instanceof ORSet.RemoveDeltaOp<?> remOp) {
+                    ORSet<Object> u = (ORSet<Object>) remOp.underlying();
+                    Map.Entry<Object, VersionVector> head = u.elementsMap().entrySet().iterator().next();
+                    VersionVector dot = head.getValue();
+                    if (u.needPruningFrom(removed) || dot.needPruningFrom(removed)) {
+                        return new ORSet.RemoveDeltaOp<>(new ORSet<>(
+                                Map.of(head.getKey(), dot.pruningCleanup(removed)),
+                                u.vvector().pruningCleanup(removed)));
+                    }
+                    return remOp;
+                }
+                if (delta instanceof ORSet.FullStateDeltaOp<?> fullOp) {
+                    ORSet<Object> u = (ORSet<Object>) fullOp.underlying();
+                    return u.needPruningFrom(removed) ? new ORSet.FullStateDeltaOp<>(u.pruningCleanup(removed)) : fullOp;
+                }
+                if (delta instanceof ORSet.DeltaGroup<?> group) {
+                    boolean changed = false;
+                    List<ORSet.DeltaOp> cleanedOps = new ArrayList<>(group.ops().size());
+                    for (ORSet.DeltaOp elem : group.ops()) {
+                        ORSet.DeltaOp cleanedElem = cleanORSetDelta(elem, removed);
+                        if (cleanedElem != elem) {
+                            changed = true;
+                        }
+                        cleanedOps.add(cleanedElem);
+                    }
+                    return changed ? new ORSet.DeltaGroup<>(cleanedOps) : group;
+                }
+                return delta;
             }
 
             public DataEnvelope addSeen(Address node) {
@@ -1031,9 +1122,19 @@ public final class Replicator extends AbstractLoggingActor
                     DeltaEntry de = entry.getValue();
                     if (de.delta() != Internal.DeltaPropagation.NO_DELTA_PLACEHOLDER) {
                         Optional<Internal.DataEnvelope> existing = getData(entry.getKey());
-                        Internal.DataEnvelope env = existing
-                                .map(e -> new Internal.DataEnvelope(de.delta(), e.pruning(), e.deltaVersions()))
-                                .orElseGet(() -> new Internal.DataEnvelope(de.delta()));
+                        Internal.DataEnvelope env;
+                        if (existing.isPresent()) {
+                            Internal.DataEnvelope e = existing.get();
+                            if (!(de.delta() instanceof RequiresCausalDeliveryOfDeltas)
+                                    && e.data() instanceof RemovedNodePruning
+                                    && e.hasPruningPerformed()) {
+                                env = e;
+                            } else {
+                                env = new Internal.DataEnvelope(de.delta(), e.pruning(), e.deltaVersions());
+                            }
+                        } else {
+                            env = new Internal.DataEnvelope(de.delta());
+                        }
                         map.put(entry.getKey(), new Internal.Delta(env, de.fromSeqNr(), de.toSeqNr()));
                     }
                 }
@@ -1261,7 +1362,7 @@ public final class Replicator extends AbstractLoggingActor
                 ReplicatedData updated = u.applyModify(Optional.of(existing));
                 if (updated instanceof DeltaReplicatedData drd && settings.deltaCrdtEnabled()) {
                     delta = drd.delta().isPresent()
-                            ? drd.delta().get()
+                            ? existingEnv.cleanDelta(drd.delta().get())
                             : Internal.DeltaPropagation.NO_DELTA_PLACEHOLDER;
                     nextEnvelope = existingEnv.merge(drd.resetDelta());
                 } else {
@@ -1304,6 +1405,8 @@ public final class Replicator extends AbstractLoggingActor
                 writeEnvelope = newEnvelope;
                 writeDelta = new Internal.Delta(
                         new Internal.DataEnvelope(delta, newEnvelope.pruning(), newEnvelope.deltaVersions()), v, v);
+            } else if (newEnvelope.data() instanceof RemovedNodePruning && newEnvelope.hasPruningPerformed()) {
+                writeEnvelope = newEnvelope;
             } else {
                 writeEnvelope = new Internal.DataEnvelope(delta, newEnvelope.pruning(), newEnvelope.deltaVersions());
             }
@@ -1367,9 +1470,9 @@ public final class Replicator extends AbstractLoggingActor
         } else {
             Internal.DataEnvelope resolved;
             if (writeEnvelope.data() instanceof ReplicatedDelta rd) {
-                DeltaReplicatedData zero = rd.zero();
-                resolved = new Internal.DataEnvelope(
-                        zero.mergeDelta(rd), writeEnvelope.pruning(), writeEnvelope.deltaVersions());
+                resolved = new Internal.DataEnvelope(rd.zero()).merge(writeEnvelope);
+            } else if (!writeEnvelope.pruning().isEmpty()) {
+                resolved = writeEnvelope.cleanedIfNeeded();
             } else {
                 resolved = writeEnvelope;
             }
@@ -1421,9 +1524,28 @@ public final class Replicator extends AbstractLoggingActor
         }
     }
 
+    private boolean hasNewPruningPerformed(
+            Optional<Internal.DataEnvelope> oldEnvelope, Internal.DataEnvelope newEnvelope) {
+        for (Map.Entry<UniqueAddress, PruningState> e : newEnvelope.pruning().entrySet()) {
+            if (e.getValue() instanceof PruningState.PruningPerformed) {
+                boolean existed = oldEnvelope.isPresent()
+                        && oldEnvelope.get().pruning().get(e.getKey()) instanceof PruningState.PruningPerformed;
+                if (!existed) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private Internal.DataEnvelope setData(String key, Internal.DataEnvelope envelope) {
         Internal.DataEnvelope newEnvelope = envelope;
         if (settings.deltaCrdtEnabled()) {
+            if (!envelope.pruning().isEmpty()
+                    && envelope.data() instanceof DeltaReplicatedData
+                    && hasNewPruningPerformed(getData(key), envelope)) {
+                deltaPropagationSelector.update(key, Internal.DeltaPropagation.NO_DELTA_PLACEHOLDER);
+            }
             VersionVector deltaVersions = envelope.deltaVersions();
             long currVersion = deltaPropagationSelector.currentVersion(key);
             if (currVersion != 0L && currVersion != deltaVersions.versionAt(selfUniqueAddress)) {
@@ -1741,6 +1863,22 @@ public final class Replicator extends AbstractLoggingActor
     }
 
     private void receiveStatus(
+            Map<String, Internal.DigestEntry> otherDigests,
+            int chunk,
+            int totChunks,
+            Optional<Long> fromSystemUid) {
+        if (totChunks < 1 || chunk < 0 || chunk >= totChunks) {
+            log().warning(
+                    "Ignoring gossip status from [{}] with malformed chunk [{}] of [{}].",
+                    replyTo.path().address(),
+                    chunk,
+                    totChunks);
+            return;
+        }
+        receiveWellFormedStatus(otherDigests, chunk, totChunks, fromSystemUid);
+    }
+
+    private void receiveWellFormedStatus(
             Map<String, Internal.DigestEntry> otherDigests,
             int chunk,
             int totChunks,

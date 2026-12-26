@@ -615,7 +615,7 @@ public final class ShardRegion extends AbstractLoggingActor {
         }
         ActorRef existing = shards.get(shardId);
         if (existing != null) {
-            return Optional.of(existing);
+            return handingOff.contains(existing) ? Optional.empty() : Optional.of(existing);
         }
         if (isProxyOnly()) {
             throw new IllegalStateException("Shard must not be allocated to a proxy only ShardRegion");
@@ -643,9 +643,11 @@ public final class ShardRegion extends AbstractLoggingActor {
     }
 
     private void initializeShard(String id, ActorRef shard) {
-        log().debug("{}: Shard was initialized [{}]", typeName, id);
-        startingShards.remove(id);
-        deliverBufferedMessages(id, shard);
+        if (shard.equals(shards.get(id)) && !handingOff.contains(shard)) {
+            log().debug("{}: Shard was initialized [{}]", typeName, id);
+            startingShards.remove(id);
+            deliverBufferedMessages(id, shard);
+        }
     }
 
     private void receiveBeginHandOff(ShardCoordinator.Internal.BeginHandOff msg) {

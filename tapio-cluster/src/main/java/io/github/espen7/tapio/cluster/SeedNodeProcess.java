@@ -60,10 +60,8 @@ public abstract class SeedNodeProcess extends AbstractLoggingActor {
 
     /** INTERNAL API：向候选种子节点发送携带非敏感配置的 {@link InternalClusterAction.InitJoin}。 */
     protected final void receiveJoinSeedNode(Set<Address> seedNodes) {
-        List<String> requiredNonSensitiveKeys = JoinConfigCompatChecker.removeSensitiveKeys(
-                joinConfigCompatChecker.requiredKeys(), cluster.settings());
-        Config configToValidate = JoinConfigCompatChecker.filterWithKeys(
-                requiredNonSensitiveKeys, getContext().system().settings().config());
+        Config configToValidate = JoinConfigCompatChecker.filterRequiredKeys(
+                joinConfigCompatChecker.requiredKeys(), getContext().system().settings().config(), cluster.settings());
         InternalClusterAction.InitJoin msg = new InternalClusterAction.InitJoin(configToValidate);
         for (Address a : seedNodes) {
             getContext().actorSelection(getContext().parent().path().toStringWithAddress(a)).tell(msg, getSelf());
@@ -95,8 +93,15 @@ public abstract class SeedNodeProcess extends AbstractLoggingActor {
             InternalClusterAction.CompatibleConfig configCheck,
             Supplier<Receive> doneBehavior) {
         logInitJoinAckReceived(origin);
-        ConfigValidation validation = joinConfigCompatChecker.check(
-                configCheck.clusterConfig(), getContext().system().settings().config());
+        ConfigValidation validation;
+        try {
+            validation = joinConfigCompatChecker.check(
+                    configCheck.clusterConfig(), getContext().system().settings().config());
+        } catch (Throwable ex) {
+            if (!io.github.espen7.tapio.util.NonFatal.apply(ex)) throw ex;
+            validation = new Invalid(List.of(
+                    "Configuration compatibility check failed with " + ex.getClass().getName() + ": " + ex.getMessage()));
+        }
         if (validation instanceof Valid) {
             getContext().parent().tell(new ClusterUserAction.JoinTo(joinTo), getSelf());
             stopOrBecome(doneBehavior);

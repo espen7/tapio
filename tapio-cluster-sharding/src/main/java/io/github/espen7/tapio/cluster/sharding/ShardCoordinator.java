@@ -295,8 +295,27 @@ public abstract class ShardCoordinator extends AbstractLoggingActor {
         }
     }
 
+    protected final State mergeRememberedShards(State target, Set<String> rememberedShards) {
+        if (rememberedShards.isEmpty()) {
+            return target;
+        }
+        Set<String> newUnallocated = new HashSet<>(target.unallocatedShards());
+        for (String shardId : rememberedShards) {
+            if (!target.shards().containsKey(shardId)) {
+                newUnallocated.add(shardId);
+            }
+        }
+        return new State(
+                target.shards(),
+                target.regions(),
+                target.regionProxies(),
+                Collections.unmodifiableSet(newUnallocated));
+    }
+
     protected final void onStateInitialized(State loaded) {
-        this.state = loaded;
+        this.state = settings.rememberEntities() && !unallocatedToRestart.isEmpty()
+                ? mergeRememberedShards(loaded, unallocatedToRestart)
+                : loaded;
         this.stateInitialized = true;
         for (ActorRef region : state.regions().keySet()) {
             getContext().watch(region);

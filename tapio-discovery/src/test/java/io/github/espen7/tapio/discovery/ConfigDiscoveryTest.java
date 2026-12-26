@@ -21,8 +21,21 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConfigDiscoveryTest {
+
+    @Test
+    void lookupWithDiscardCachePreservesEqualityAndUpdatesToString() {
+        Lookup base = Lookup.create("my-svc").withPortName("http").withProtocol("tcp");
+        Lookup bypass = base.withDiscardCache();
+        assertFalse(base.discardCache());
+        assertTrue(bypass.discardCache());
+        assertEquals(base, bypass);
+        assertEquals(base.hashCode(), bypass.hashCode());
+        assertTrue(bypass.toString().contains("discardCache"));
+    }
 
     @Test
     void configDiscoveryResolvesConfiguredEndpoints() throws Exception {

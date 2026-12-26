@@ -579,7 +579,12 @@ public final class ORSet<A> implements DeltaReplicatedData, ReplicatedDataSerial
         boolean changed = false;
         for (Map.Entry<A, VersionVector> entry : elementsMap.entrySet()) {
             if (entry.getValue().needPruningFrom(removedNode)) {
-                updated.put(entry.getKey(), entry.getValue().pruningCleanup(removedNode));
+                VersionVector newDot = entry.getValue().pruningCleanup(removedNode);
+                if (newDot.isEmpty()) {
+                    updated.remove(entry.getKey());
+                } else {
+                    updated.put(entry.getKey(), newDot);
+                }
                 changed = true;
             }
         }

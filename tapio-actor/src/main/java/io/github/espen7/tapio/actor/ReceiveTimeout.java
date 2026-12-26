@@ -18,7 +18,8 @@ import java.time.Duration;
 import java.util.Objects;
 
 /** Actor 在配置的静默时间后收到的普通消息。 */
-public record ReceiveTimeout(Duration timeout) implements PossiblyHarmful, Serializable {
+public record ReceiveTimeout(Duration timeout)
+        implements PossiblyHarmful, NoSerializationVerificationNeeded, Serializable {
     public ReceiveTimeout {
         Objects.requireNonNull(timeout, "timeout");
     }

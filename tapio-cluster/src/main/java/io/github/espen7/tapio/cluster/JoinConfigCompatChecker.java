@@ -13,15 +13,19 @@
 package io.github.espen7.tapio.cluster;
 
 import com.typesafe.config.Config;
+import com.typesafe.config.ConfigException;
 import com.typesafe.config.ConfigFactory;
 import com.typesafe.config.ConfigValue;
+import com.typesafe.config.ConfigValueType;
 import io.github.espen7.tapio.actor.ExtendedActorSystem;
 import io.github.espen7.tapio.annotation.InternalApi;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 加入集群时的配置兼容性检查器抽象基类。
@@ -88,6 +92,31 @@ public abstract class JoinConfigCompatChecker {
             }
         }
         return incompatible.isEmpty() ? Valid.INSTANCE : new Invalid(incompatible);
+    }
+
+    /**
+     * INTERNAL API：从完整配置中提取 {@code requiredKeys} 对应的非敏感配置子集，忽略非法或未解析路径。
+     */
+    @InternalApi
+    public static Config filterRequiredKeys(
+            List<String> requiredKeys, Config config, ClusterSettings clusterSettings) {
+        Set<String> leafKeys = new LinkedHashSet<>();
+        for (String key : requiredKeys) {
+            try {
+                if (config.hasPath(key)) {
+                    if (config.getValue(key).valueType() == ConfigValueType.OBJECT) {
+                        for (Map.Entry<String, ConfigValue> entry : config.withOnlyPath(key).entrySet()) {
+                            leafKeys.add(entry.getKey());
+                        }
+                    } else {
+                        leafKeys.add(key);
+                    }
+                }
+            } catch (ConfigException.BadPath | ConfigException.NotResolved ignored) {
+            }
+        }
+        List<String> nonSensitiveKeys = removeSensitiveKeys(List.copyOf(leafKeys), clusterSettings);
+        return filterWithKeys(nonSensitiveKeys, config);
     }
 
     /**

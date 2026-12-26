@@ -178,7 +178,7 @@ class DispatcherLifecycleTest {
     }
 
     @Test
-    void mailboxSubmissionFailureReportsFirstRejectionAndRestoresIdleState() {
+    void mailboxSubmissionFailureSchedulesRetryAndKeepsScheduledState() {
         system = ActorSystem.create("dispatcher-rejected-mailbox");
         ManualScheduler scheduler = new ManualScheduler();
         RejectingExecutor executor = new RejectingExecutor();
@@ -187,12 +187,11 @@ class DispatcherLifecycleTest {
         system.eventStream().subscribe(new CaptureActorRef(events), Error.class);
         Mailbox mailbox = new DefaultSystemMessageQueue(new UnboundedMailbox.MessageQueue()) {};
 
-        RejectedExecutionException thrown = assertThrows(RejectedExecutionException.class,
-                () -> dispatcher.registerForExecution(mailbox, true, true));
+        assertTrue(dispatcher.registerForExecution(mailbox, true, true));
 
         assertEquals(2, executor.attempts.get());
-        assertEquals("rejected-2", thrown.getMessage());
-        assertFalse(mailbox.isScheduled());
+        assertTrue(mailbox.isScheduled());
+        assertEquals(1, scheduler.tasks.size());
         Error event = (Error) events.poll();
         assertNotNull(event);
         assertEquals(Dispatcher.class.getName(), event.source());

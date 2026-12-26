@@ -147,6 +147,33 @@ public class Dispatcher extends MessageDispatcher {
         registerForExecution(mbox, false, true);
     }
 
+    private final ExecutionContext timerThreadExecutionContext = new ExecutionContext() {
+        @Override
+        public void execute(Runnable runnable) {
+            runnable.run();
+        }
+
+        @Override
+        public void reportFailure(Throwable t) {
+            Dispatcher.this.reportFailure(t);
+        }
+    };
+
+    private final class MailboxRetry implements Runnable {
+        private final Mailbox mbox;
+        private final int attempt;
+
+        private MailboxRetry(Mailbox mbox, int attempt) {
+            this.mbox = mbox;
+            this.attempt = attempt;
+        }
+
+        @Override
+        public void run() {
+            retryMailbox(mbox, attempt);
+        }
+    }
+
     @Override
     public boolean registerForExecution(Mailbox mbox, boolean hasMessageHint, boolean hasSystemMessageHint) {
         if (!mbox.canBeScheduledForExecution(hasMessageHint, hasSystemMessageHint)) return false;
@@ -159,11 +186,50 @@ public class Dispatcher extends MessageDispatcher {
                 executorService().execute(mbox);
                 return true;
             } catch (RejectedExecutionException e2) {
-                mbox.setAsIdle();
+                boolean willRetry = scheduleMailboxRetry(mbox, 1);
+                if (!willRetry) mbox.setAsIdle();
                 DispatchFailureReporting.report(eventStream,
                         new Error(getClass().getName(), getClass(),
                                 "registerForExecution was rejected twice!", e2));
+                if (willRetry) return true;
                 throw e2;
+            }
+        }
+    }
+
+    /**
+     * 重新调度被 executor 拒绝的 mailbox。
+     *
+     * <p>在 executor 接受之前 mailbox 必须保持 {@code Scheduled} 状态，使本重试成为唯一在途提交；
+     * 重试本身直接在定时器线程运行，避免依赖当前持续拒绝任务的 executor。</p>
+     *
+     * @return 若调度器已关闭返回 {@code false}，由调用方负责释放 {@code Scheduled} 状态
+     */
+    private boolean scheduleMailboxRetry(Mailbox mbox, int attempt) {
+        try {
+            long delayMillis = Math.min(10L << Math.min(attempt - 1, 5), 200L);
+            scheduler.scheduleOnce(Duration.ofMillis(delayMillis), new MailboxRetry(mbox, attempt),
+                    timerThreadExecutionContext);
+            return true;
+        } catch (IllegalStateException ignored) {
+            return false;
+        }
+    }
+
+    private void retryMailbox(Mailbox mbox, int attempt) {
+        if (!mbox.isClosed()) {
+            try {
+                executorService().execute(mbox);
+            } catch (RejectedExecutionException e) {
+                boolean willRetry = scheduleMailboxRetry(mbox, attempt + 1);
+                if (!willRetry) mbox.setAsIdle();
+                if (!willRetry || (attempt >= 8 && Integer.bitCount(attempt) == 1)) {
+                    DispatchFailureReporting.report(eventStream,
+                            new Error(getClass().getName(), getClass(),
+                                    "mailbox of [" + mbox.actor().self() + "] was rejected by the executor, "
+                                            + (willRetry ? "still retrying" : "giving up")
+                                            + " after " + attempt + " retries", e));
+                }
             }
         }
     }

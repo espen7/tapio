@@ -34,7 +34,7 @@ public abstract class MessageDispatcher extends AbstractMessageDispatcher implem
     protected final MessageDispatcherConfigurator configurator;
     protected final Mailboxes mailboxes;
     protected final EventStream eventStream;
-    private final Scheduler scheduler;
+    protected final Scheduler scheduler;
 
     @SuppressWarnings("unused")
     private volatile long _inhabitantsDoNotCallMeDirectly;

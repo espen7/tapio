@@ -288,8 +288,13 @@ public final class ReliableDeliverySupervisor extends AbstractLoggingActor {
     }
 
     private Receive gated(boolean writerTerminated, boolean earlyUngateRequested) {
+        return gated(writerTerminated, earlyUngateRequested, false);
+    }
+
+    private Receive gated(boolean writerTerminated, boolean earlyUngateRequested, boolean resumeReadingRequested) {
         return receiveBuilder()
                 .match(Terminated.class, ignored -> !writerTerminated, ignored -> {
+                    getContext().become(gated(true, earlyUngateRequested, resumeReadingRequested));
                     if (earlyUngateRequested) {
                         getSelf().tell(Ungate.INSTANCE, getSelf());
                     } else {
@@ -300,12 +305,11 @@ public final class ReliableDeliverySupervisor extends AbstractLoggingActor {
                                 getContext().dispatcher(),
                                 getSelf());
                     }
-                    getContext().become(gated(true, earlyUngateRequested));
                 })
                 .match(IsIdle.class, ignored -> getSender().tell(Idle.INSTANCE, getSelf()))
                 .match(Ungate.class, ignored -> {
                     if (!writerTerminated) {
-                        getContext().become(gated(false, true));
+                        getContext().become(gated(false, true, resumeReadingRequested));
                     } else if (!resendBuffer.nonAcked().isEmpty() || !resendBuffer.nacked().isEmpty()) {
                         if (bailoutAtNanos != null && System.nanoTime() - bailoutAtNanos >= 0L) {
                             throw new HopelessAssociation(
@@ -315,6 +319,9 @@ public final class ReliableDeliverySupervisor extends AbstractLoggingActor {
                                     new TimeoutException(
                                             "Delivery of system messages timed out and they were dropped."));
                         }
+                        this.writer = createWriter();
+                        goToActive();
+                    } else if (resumeReadingRequested) {
                         this.writer = createWriter();
                         goToActive();
                     } else {
@@ -331,24 +338,28 @@ public final class ReliableDeliverySupervisor extends AbstractLoggingActor {
                 .match(EndpointWriter.ResumeReading.class, ignored -> {
                     if (!writerTerminated) {
                         writer.tell(EndpointWriter.ResumeReading.INSTANCE, getSelf());
-                        getContext().become(gated(false, true));
+                        getContext().become(gated(false, true, true));
                     } else {
                         this.writer = createWriter();
                         goToActive();
                     }
                 })
                 .match(EndpointWriter.StopReading.class, s -> {
-                    EndpointWriter.StoppedReading stopped = new EndpointWriter.StoppedReading(s.writer());
-                    s.replyTo().tell(stopped, getSelf());
-                    getSender().tell(stopped, getSelf());
+                    if (resumeReadingRequested) {
+                        getContext().become(gated(writerTerminated, earlyUngateRequested, false));
+                    }
+                    s.replyTo().tell(new EndpointWriter.StoppedReading(s.writer()), getSelf());
                 })
                 .match(Reconnect.class, ignored -> {
                     prepareForReconnect();
                     if (writerTerminated) {
+                        if (resumeReadingRequested) {
+                            getContext().become(gated(true, earlyUngateRequested, false));
+                        }
                         getSelf().tell(Ungate.INSTANCE, getSelf());
                     } else {
                         getContext().stop(writer);
-                        getContext().become(gated(false, true));
+                        getContext().become(gated(false, true, false));
                     }
                 })
                 .build();

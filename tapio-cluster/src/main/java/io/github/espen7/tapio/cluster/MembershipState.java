@@ -283,7 +283,7 @@ public final class MembershipState {
     }
 
     public Optional<UniqueAddress> leaderOf(NavigableSet<Member> mbrs) {
-        Reachability reachability = dcReachability();
+        Reachability reachability = dcReachabilityExcludingDownedObservers();
         boolean allReachable = reachability.isAllReachable();
         List<Member> reachableMembersInDc = new ArrayList<>();
         for (Member m : mbrs) {
@@ -307,6 +307,50 @@ public final class MembershipState {
 
     public boolean isInSameDc(UniqueAddress node) {
         return node.equals(selfUniqueAddress) || latestGossip.member(node).dataCenter().equals(selfDc);
+    }
+
+    /**
+     * INTERNAL API：判断是否需要启动 Gossip 加速 tick（与上游 {@code MembershipState.isGossipSpeedupNeeded} 对齐）。
+     */
+    @InternalApi
+    public boolean isGossipSpeedupNeeded() {
+        if (latestGossip.members().size() <= 1) {
+            return false;
+        }
+        if (latestGossip.isMultiDc()) {
+            boolean hasLocalDown = false;
+            int localMembers = 0;
+            int localSeen = 0;
+            boolean hasLocalConvergenceMember = false;
+            for (Member m : latestGossip.members()) {
+                if (m.dataCenter().equals(selfDc)) {
+                    if (m.status() == MemberStatus.Down) {
+                        hasLocalDown = true;
+                        break;
+                    }
+                    localMembers++;
+                    if (latestGossip.seenByNode(m.uniqueAddress())) {
+                        localSeen++;
+                    }
+                    if (CONVERGENCE_MEMBER_STATUS.contains(m.status())) {
+                        hasLocalConvergenceMember = true;
+                    }
+                }
+            }
+            if (hasLocalDown) {
+                return true;
+            }
+            if (hasLocalConvergenceMember) {
+                return localSeen * 2 < localMembers;
+            }
+            return latestGossip.seenBy().size() * 2 < latestGossip.members().size();
+        }
+        for (Member m : latestGossip.members()) {
+            if (m.status() == MemberStatus.Down) {
+                return true;
+            }
+        }
+        return latestGossip.seenBy().size() * 2 < latestGossip.members().size();
     }
 
     /** 判断指定节点是否为合法 Gossip 推送目标（非本机且从本机视角可达）。 */

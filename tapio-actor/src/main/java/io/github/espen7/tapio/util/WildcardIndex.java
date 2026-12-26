@@ -15,10 +15,14 @@ package io.github.espen7.tapio.util;
 
 import io.github.espen7.tapio.annotation.InternalApi;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiFunction;
 
 /**
  * 按 ActorPath 元素查找部署配置的索引
@@ -152,26 +156,59 @@ public final class WildcardIndex<T> {
             return new WildcardTree<>(data, updated, wildcardSuffixChildren);
         }
 
-        WildcardTree<T> findWithSingleWildcard(Iterator<String> elems) {
-            WildcardTree<T> current = this;
-            while (true) {
-                if (!elems.hasNext()) return current;
-                String nextElement = elems.next();
-                WildcardTree<T> branch = current.children.get(nextElement);
-                if (branch == null) branch = current.children.get("*");
-                if (branch == null) {
-                    WildcardTree<T> suffix = null;
-                    for (Map.Entry<String, WildcardTree<T>> entry : current.wildcardSuffixChildren.entrySet()) {
-                        if (nextElement.startsWith(entry.getKey())) {
-                            suffix = entry.getValue();
-                            break;
-                        }
-                    }
-                    if (suffix == null) return new WildcardTree<>();
-                    branch = suffix;
-                }
-                current = branch;
+        private WildcardTree<T> findMatchingSuffix(
+                String nextElement,
+                Iterator<String> elems,
+                BiFunction<WildcardTree<T>, Iterator<String>, WildcardTree<T>> search) {
+            if (wildcardSuffixChildren.isEmpty()) {
+                return new WildcardTree<>();
             }
+            String singleKey = null;
+            WildcardTree<T> singleBranch = null;
+            List<Map.Entry<String, WildcardTree<T>>> matches = null;
+            for (Map.Entry<String, WildcardTree<T>> entry : wildcardSuffixChildren.entrySet()) {
+                if (nextElement.startsWith(entry.getKey())) {
+                    if (singleBranch == null) {
+                        singleKey = entry.getKey();
+                        singleBranch = entry.getValue();
+                    } else {
+                        if (matches == null) {
+                            matches = new ArrayList<>();
+                            matches.add(Map.entry(singleKey, singleBranch));
+                        }
+                        matches.add(entry);
+                    }
+                }
+            }
+            if (singleBranch == null) {
+                return new WildcardTree<>();
+            }
+            if (matches == null) {
+                return search.apply(singleBranch, elems);
+            }
+            List<String> rest = new ArrayList<>();
+            while (elems.hasNext()) {
+                rest.add(elems.next());
+            }
+            matches.sort(Comparator.comparingInt((Map.Entry<String, WildcardTree<T>> e) -> e.getKey().length()).reversed());
+            WildcardTree<T> found = new WildcardTree<>();
+            for (Map.Entry<String, WildcardTree<T>> entry : matches) {
+                found = search.apply(entry.getValue(), rest.iterator());
+                if (found.data != null) {
+                    return found;
+                }
+            }
+            return found;
+        }
+
+        WildcardTree<T> findWithSingleWildcard(Iterator<String> elems) {
+            if (!elems.hasNext()) return this;
+            String nextElement = elems.next();
+            WildcardTree<T> branch = children.get(nextElement);
+            if (branch != null) return branch.findWithSingleWildcard(elems);
+            WildcardTree<T> wildcardBranch = children.get("*");
+            if (wildcardBranch != null) return wildcardBranch.findWithSingleWildcard(elems);
+            return findMatchingSuffix(nextElement, elems, WildcardTree::findWithSingleWildcard);
         }
 
         WildcardTree<T> findWithTerminalDoubleWildcard(Iterator<String> elems) {
@@ -179,17 +216,20 @@ public final class WildcardIndex<T> {
         }
 
         private WildcardTree<T> findWithTerminalDoubleWildcard(Iterator<String> elems, WildcardTree<T> alt) {
-            WildcardTree<T> current = this;
-            WildcardTree<T> currentAlt = alt;
-            while (true) {
-                if (!elems.hasNext()) return current;
-                currentAlt = current.children.getOrDefault("**", currentAlt);
-                String nextElement = elems.next();
-                WildcardTree<T> branch = current.children.get(nextElement);
-                if (branch == null) branch = current.children.get("*");
-                if (branch == null) return currentAlt;
-                current = branch;
+            if (!elems.hasNext()) {
+                return data != null ? this : alt;
             }
+            WildcardTree<T> newAlt = children.getOrDefault("**", alt);
+            String nextElement = elems.next();
+            WildcardTree<T> branch = children.get(nextElement);
+            if (branch != null) return branch.findWithTerminalDoubleWildcard(elems, newAlt);
+            WildcardTree<T> wildcardBranch = children.get("*");
+            if (wildcardBranch != null) return wildcardBranch.findWithTerminalDoubleWildcard(elems, newAlt);
+            WildcardTree<T> suffixMatch = findMatchingSuffix(
+                    nextElement,
+                    elems,
+                    (b, rest) -> b.findWithTerminalDoubleWildcard(rest, new WildcardTree<>()));
+            return suffixMatch.data != null ? suffixMatch : newAlt;
         }
     }
 }

@@ -18,6 +18,7 @@ import io.github.espen7.tapio.actor.ActorSelectionMessage;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.Cancellable;
 import io.github.espen7.tapio.actor.DeadLetter;
+import io.github.espen7.tapio.actor.DeadLetterSuppression;
 import io.github.espen7.tapio.actor.Deploy;
 import io.github.espen7.tapio.actor.ExtendedActorSystem;
 import io.github.espen7.tapio.actor.NoSerializationVerificationNeeded;
@@ -42,6 +43,7 @@ import io.github.espen7.tapio.util.NonFatal;
 import java.io.NotSerializableException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Optional;
@@ -267,9 +269,28 @@ public final class EndpointWriter extends EndpointActor {
         throw new IllegalStateException("EndpointWriter must not be restarted");
     }
 
+    private TakeOver pendingTakeOver;
+    private Cancellable handoffTimer;
+
+    private record HandoffTimeout(ActorRef expectedReader)
+            implements NoSerializationVerificationNeeded, DeadLetterSuppression {
+    }
+
+    private void cancelHandoffTimer() {
+        if (handoffTimer != null) {
+            handoffTimer.cancel();
+            handoffTimer = null;
+        }
+    }
+
     @Override
     public void postStop() {
         ackIdleTimer.cancel();
+        cancelHandoffTimer();
+        if (pendingTakeOver != null) {
+            pendingTakeOver.handle().disassociate(stopReason, log());
+            pendingTakeOver = null;
+        }
         EndpointManager.Send ps;
         while ((ps = prioBuffer.poll()) != null) {
             extendedSystem.deadLetters().tell(ps, ActorRef.noSender);
@@ -334,11 +355,8 @@ public final class EndpointWriter extends EndpointActor {
         return receiveBuilder()
                 .match(EndpointManager.Send.class, this::enqueueInBuffer)
                 .match(BackoffTimer.class, ignored -> sendBufferedMessages())
-                .match(ResumeReading.class, ignored -> {
-                    if (reader != null) {
-                        reader.tell(ResumeReading.INSTANCE, getSelf());
-                    }
-                })
+                .match(StopReading.class, this::enqueueInBuffer)
+                .match(ResumeReading.class, ignored -> enqueueInBuffer(ResumeReading.INSTANCE))
                 .match(FlushAndStop.class, ignored -> {
                     buffer.offer(FlushAndStop.INSTANCE);
                     getContext().system().scheduler().scheduleOnce(
@@ -355,11 +373,43 @@ public final class EndpointWriter extends EndpointActor {
 
     private Receive handoff() {
         return receiveBuilder()
-                .match(Terminated.class, ignored -> {
-                    this.reader = startReadEndpoint(handle.orElseThrow());
-                    becomeWritingOrSendBufferedMessages();
+                .match(Terminated.class, t -> t.actor().equals(reader), ignored -> {
+                    cancelHandoffTimer();
+                    TakeOver pending = this.pendingTakeOver;
+                    this.pendingTakeOver = null;
+                    if (pending != null) {
+                        this.handle = Optional.of(pending.handle());
+                        this.reader = startReadEndpoint(pending.handle());
+                        pending.replyTo().tell(new TookOver(getSelf(), pending.handle()), getSelf());
+                        becomeWritingOrSendBufferedMessages();
+                    } else if (handle.isPresent()) {
+                        this.reader = startReadEndpoint(handle.get());
+                        becomeWritingOrSendBufferedMessages();
+                    }
+                })
+                .match(HandoffTimeout.class, ht -> ht.expectedReader().equals(reader), ignored -> {
+                    cancelHandoffTimer();
+                    if (reader != null) {
+                        reader.tell(new AssociationHandle.Disassociated(AssociationHandle.Unknown.INSTANCE), getSelf());
+                    }
+                })
+                .match(TakeOver.class, takeOver -> {
+                    if (pendingTakeOver != null && pendingTakeOver.handle() != takeOver.handle()) {
+                        pendingTakeOver.handle().disassociate("the association was replaced by a new one", log());
+                    }
+                    this.pendingTakeOver = takeOver;
+                })
+                .match(FlushAndStop.class, ignored -> {
+                    cancelHandoffTimer();
+                    if (pendingTakeOver != null) {
+                        pendingTakeOver.handle().disassociate(AssociationHandle.Shutdown.INSTANCE, log());
+                        pendingTakeOver = null;
+                    }
+                    flushAndStop();
                 })
                 .match(EndpointManager.Send.class, this::enqueueInBuffer)
+                .match(StopReading.class, this::enqueueInBuffer)
+                .match(ResumeReading.class, ignored -> enqueueInBuffer(ResumeReading.INSTANCE))
                 .match(OutboundAck.class, ignored -> { })
                 .matchAny(this::handleCommon)
                 .build();
@@ -370,22 +420,36 @@ public final class EndpointWriter extends EndpointActor {
             case Terminated t when t.actor().equals(reader) ->
                     failAndThrow(new EndpointDisassociatedException("Disassociated"), LogEvent.Level.DEBUG);
             case StopReading sr -> {
-                if (reader != null) {
+                if (reader != null && buffer.isEmpty()) {
                     reader.tell(sr, sr.replyTo());
                 } else {
                     enqueueInBuffer(sr);
                 }
             }
             case ResumeReading ignored -> {
-                if (reader != null) {
+                if (reader != null && buffer.isEmpty()) {
                     reader.tell(ResumeReading.INSTANCE, getSelf());
+                } else {
+                    enqueueInBuffer(ResumeReading.INSTANCE);
                 }
             }
             case TakeOver takeOver -> {
-                handle.ifPresent(h -> h.disassociate("the association was replaced by a new one", log()));
-                this.handle = Optional.of(takeOver.handle());
-                takeOver.replyTo().tell(new TookOver(getSelf(), takeOver.handle()), getSelf());
-                getContext().become(handoff());
+                if (reader != null) {
+                    ActorRef oldReader = reader;
+                    Optional<TapioProtocolHandle> prevHandle = this.handle;
+                    this.handle = Optional.empty();
+                    prevHandle.ifPresent(h -> h.disassociate("the association was replaced by a new one", log()));
+                    this.pendingTakeOver = takeOver;
+                    Duration timeout = settings.FlushWait;
+                    this.handoffTimer = getContext().system().scheduler().scheduleOnce(
+                            timeout, getSelf(), new HandoffTimeout(oldReader),
+                            getContext().dispatcher(), getSelf());
+                    getContext().become(handoff());
+                } else {
+                    takeOver.handle().disassociate(
+                            "unexpected TakeOver while EndpointWriter has no active reader", log());
+                    unhandled(message);
+                }
             }
             case FlushAndStop ignored -> {
                 this.stopReason = AssociationHandle.Shutdown.INSTANCE;
@@ -399,6 +463,7 @@ public final class EndpointWriter extends EndpointActor {
             }
             case AckIdleCheckTimer ignored -> { }
             case FlushAndStopTimeout ignored -> { }
+            case HandoffTimeout ignored -> { }
             case BackoffTimer ignored -> { }
             default -> unhandled(message);
         }

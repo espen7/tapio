@@ -225,13 +225,17 @@ public abstract class SupervisorStrategy {
     /**
      * 将重试时间窗转换为毫秒数。
      *
+     * <p>正值但不足 1 毫秒的时间窗会被保留为 1 毫秒，以避免被截断为 0。</p>
+     *
      * @param withinTimeRange 重试时间窗
      * @return 毫秒数；负 duration 返回 {@code null} 表示无时间窗
      */
     protected static Integer windowMillis(java.time.Duration withinTimeRange) {
         if (withinTimeRange.isNegative()) return null;
         try {
-            return (int) Math.min(Integer.MAX_VALUE, withinTimeRange.toMillis());
+            long millis = withinTimeRange.toMillis();
+            if (!withinTimeRange.isZero() && millis == 0L) return 1;
+            return (int) Math.min(Integer.MAX_VALUE, millis);
         } catch (ArithmeticException ignored) {
             return Integer.MAX_VALUE;
         }

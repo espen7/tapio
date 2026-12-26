@@ -233,13 +233,29 @@ public final class InternalClusterAction {
     }
 
     /** 向 {@link ClusterDomainEventPublisher} 发送的状态发布消息。 */
-    public sealed interface PublishMessage permits PublishChanges, PublishEvent {
+    public sealed interface PublishMessage permits PublishChanges, PublishChangesAndCompleteExiting, PublishEvent {
     }
 
     public record PublishChanges(MembershipState state) implements PublishMessage {
     }
 
+    /**
+     * 替换首次本地 Exiting 快照的 {@link PublishChanges}，由发布者应用快照并提交事件后再完成 {@code selfExiting}。
+     */
+    public record PublishChangesAndCompleteExiting(
+            MembershipState state,
+            java.util.concurrent.CompletableFuture<io.github.espen7.tapio.Done> selfExiting)
+            implements PublishMessage, NoSerializationVerificationNeeded {
+    }
+
     public record PublishEvent(ClusterEvent.ClusterDomainEvent event) implements PublishMessage {
+    }
+
+    /**
+     * 由 {@code wait-exiting} 关闭任务发送，使成员存在性检查在 {@link ClusterCoreDaemon} 邮箱顺序内执行。
+     */
+    public record WaitForExiting(java.util.concurrent.CompletableFuture<io.github.espen7.tapio.Done> replyTo)
+            implements DeadLetterSuppression, NoSerializationVerificationNeeded {
     }
 
     /** CoordinatedShutdown 完成退出阶段后通知 {@link ClusterCoreDaemon} 的确认消息。 */

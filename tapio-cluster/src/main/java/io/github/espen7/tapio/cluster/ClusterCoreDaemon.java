@@ -90,7 +90,12 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
     private int selfDownCounter = 0;
     private boolean preparingForShutdown = false;
     private boolean exitingTasksInProgress = false;
+    private boolean exitingTasksCompleted = false;
     private Set<UniqueAddress> exitingConfirmed = new HashSet<>();
+
+    private boolean canStartExiting() {
+        return !exitingTasksInProgress && !exitingTasksCompleted;
+    }
 
     /**
      * 创建 {@link ClusterCoreDaemon} 的 {@link Props}。
@@ -139,10 +144,16 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
 
         this.coordShutdown = CoordinatedShutdown.get(getContext().system());
         this.coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExiting, "wait-exiting", () -> {
-            if (latestGossip().members().isEmpty()) {
+            if (selfExiting.isDone()) {
                 return CompletableFuture.completedFuture(Done.done());
             }
-            return selfExiting;
+            CompletableFuture<Done> waitExiting = new CompletableFuture<>();
+            selfExiting.whenComplete((done, err) -> {
+                if (err != null) waitExiting.completeExceptionally(err);
+                else waitExiting.complete(done);
+            });
+            getSelf().tell(new InternalClusterAction.WaitForExiting(waitExiting), ActorRef.noSender);
+            return waitExiting;
         });
         this.coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExitingDone, "exiting-completed", () -> {
             if (cluster.isTerminated() || cluster.selfMember().status() == MemberStatus.Down) {
@@ -259,6 +270,7 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
                         joinSeedNodesWasUnsuccessful();
                     }
                 })
+                .match(InternalClusterAction.WaitForExiting.class, this::onWaitForExiting)
                 .match(InternalClusterAction.ExitingCompleted.class, ignored -> onExitingCompleted())
                 .build();
     }
@@ -293,6 +305,7 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
                         }
                     }
                 })
+                .match(InternalClusterAction.WaitForExiting.class, this::onWaitForExiting)
                 .match(InternalClusterAction.ExitingCompleted.class, ignored -> onExitingCompleted())
                 .build();
     }
@@ -326,8 +339,15 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
                                 msg.seedNodes()))
                 .match(InternalClusterAction.ExitingConfirmed.class,
                         msg -> receiveExitingConfirmed(msg.node()))
+                .match(InternalClusterAction.WaitForExiting.class, this::onWaitForExiting)
                 .match(InternalClusterAction.ExitingCompleted.class, ignored -> onExitingCompleted())
                 .build();
+    }
+
+    private void onWaitForExiting(InternalClusterAction.WaitForExiting msg) {
+        if (latestGossip().members().isEmpty()) {
+            msg.replyTo().complete(Done.done());
+        }
     }
 
     private void onExitingCompleted() {
@@ -385,6 +405,8 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
 
     private void initJoin(Config joiningNodeConfig) {
         String joiningNodeVersion = joiningNodeConfig.hasPath("tapio.version")
+                && joiningNodeConfig.getValue("tapio.version").valueType()
+                        == com.typesafe.config.ConfigValueType.STRING
                 ? joiningNodeConfig.getString("tapio.version")
                 : "unknown";
         boolean configCheckUnsupportedByJoiningNode = joiningNodeConfig.isEmpty();
@@ -405,27 +427,40 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
         Config configWithoutSensitiveKeys = JoinConfigCompatChecker.filterWithKeys(allowedConfigPaths, sysConfig);
 
         InternalClusterAction.ConfigCheck configCheckReply;
-        ConfigValidation validation = joinConfigCompatChecker.check(joiningNodeConfig, configWithoutSensitiveKeys);
-        if (validation instanceof Valid) {
-            if (configCheckUnsupportedByJoiningNode) {
-                configCheckReply = InternalClusterAction.ConfigCheckUnsupportedByJoiningNode.INSTANCE;
+        try {
+            ConfigValidation validation = joinConfigCompatChecker.check(joiningNodeConfig, configWithoutSensitiveKeys);
+            if (validation instanceof Valid) {
+                if (configCheckUnsupportedByJoiningNode) {
+                    configCheckReply = InternalClusterAction.ConfigCheckUnsupportedByJoiningNode.INSTANCE;
+                } else {
+                    List<String> nonSensitiveKeys =
+                            JoinConfigCompatChecker.removeSensitiveKeys(joiningNodeConfig, settings);
+                    Config clusterConfig = JoinConfigCompatChecker.filterWithKeys(
+                            nonSensitiveKeys, configWithoutSensitiveKeys);
+                    configCheckReply = new InternalClusterAction.CompatibleConfig(clusterConfig);
+                }
+            } else if (validation instanceof Invalid inv) {
+                log().warning(
+                        "Found incompatible settings when [{}] tried to join: {}. Joining version [{}].",
+                        getSender().path().address(),
+                        String.join(", ", inv.errorMessages()),
+                        joiningNodeVersion);
+                configCheckReply = configCheckUnsupportedByJoiningNode
+                        ? InternalClusterAction.ConfigCheckUnsupportedByJoiningNode.INSTANCE
+                        : InternalClusterAction.IncompatibleConfig.INSTANCE;
             } else {
-                List<String> nonSensitiveKeys =
-                        JoinConfigCompatChecker.removeSensitiveKeys(joiningNodeConfig, settings);
-                Config clusterConfig = JoinConfigCompatChecker.filterWithKeys(nonSensitiveKeys, sysConfig);
-                configCheckReply = new InternalClusterAction.CompatibleConfig(clusterConfig);
+                configCheckReply = InternalClusterAction.UncheckedConfig.INSTANCE;
             }
-        } else if (validation instanceof Invalid inv) {
+        } catch (Throwable ex) {
+            if (!io.github.espen7.tapio.util.NonFatal.apply(ex)) throw ex;
             log().warning(
                     "Found incompatible settings when [{}] tried to join: {}. Joining version [{}].",
                     getSender().path().address(),
-                    String.join(", ", inv.errorMessages()),
+                    "Configuration compatibility check failed with " + ex.getClass().getName() + ": " + ex.getMessage(),
                     joiningNodeVersion);
             configCheckReply = configCheckUnsupportedByJoiningNode
                     ? InternalClusterAction.ConfigCheckUnsupportedByJoiningNode.INSTANCE
                     : InternalClusterAction.IncompatibleConfig.INSTANCE;
-        } else {
-            configCheckReply = InternalClusterAction.UncheckedConfig.INSTANCE;
         }
 
         getSender().tell(new InternalClusterAction.InitJoinAck(selfAddress, configCheckReply), getSelf());
@@ -633,6 +668,7 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
     private void exitingCompleted() {
         log().info("Exiting completed");
         exitingTasksInProgress = false;
+        exitingTasksCompleted = true;
         if (membershipState.selfMember().status() != MemberStatus.Removed) {
             membershipState = membershipState.seen();
             publishMembershipState();
@@ -845,15 +881,15 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
             };
         }
 
-        publishMembershipState();
-
         MemberStatus selfStatus = latestGossip().member(selfUniqueAddress).status();
-        if (selfStatus == MemberStatus.Exiting && !exitingTasksInProgress) {
+        boolean startingExiting = selfStatus == MemberStatus.Exiting && canStartExiting();
+        publishMembershipState(startingExiting);
+
+        if (startingExiting) {
             exitingTasksInProgress = true;
             if (coordShutdown.shutdownReason().isEmpty()) {
                 log().info("Exiting, starting coordinated shutdown");
             }
-            selfExiting.complete(Done.done());
             coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason.INSTANCE, Optional.empty());
         }
 
@@ -894,28 +930,7 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
     }
 
     private boolean isGossipSpeedupNeeded() {
-        if (latestGossip().isMultiDc()) {
-            boolean anyDownOrSameDc = false;
-            int selfDcCount = 0;
-            for (Member m : latestGossip().members()) {
-                if (m.status() == MemberStatus.Down || m.dataCenter().equals(selfDc)) {
-                    anyDownOrSameDc = true;
-                }
-                if (m.dataCenter().equals(selfDc)) {
-                    selfDcCount++;
-                }
-            }
-            long seenInSelfDc = latestGossip().seenBy().stream().filter(membershipState::isInSameDc).count();
-            return anyDownOrSameDc || seenInSelfDc < selfDcCount / 2;
-        }
-        boolean anyDown = false;
-        for (Member m : latestGossip().members()) {
-            if (m.status() == MemberStatus.Down) {
-                anyDown = true;
-                break;
-            }
-        }
-        return anyDown || latestGossip().seenBy().size() < latestGossip().members().size() / 2;
+        return membershipState.isGossipSpeedupNeeded();
     }
 
     private void gossipRandomN(int n) {
@@ -1096,15 +1111,6 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
             long nowMillis = System.currentTimeMillis();
             Gossip newGossip = latestGossip().update(changedMembers).removeAll(removed, nowMillis);
 
-            if (!exitingTasksInProgress && newGossip.member(selfUniqueAddress).status() == MemberStatus.Exiting) {
-                exitingTasksInProgress = true;
-                if (coordShutdown.shutdownReason().isEmpty()) {
-                    log().info("Exiting (leader), starting coordinated shutdown");
-                }
-                selfExiting.complete(Done.done());
-                coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason.INSTANCE, Optional.empty());
-            }
-
             exitingConfirmed.removeAll(removedExitingConfirmed);
 
             for (Member m : changedMembers) {
@@ -1128,8 +1134,17 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
         Gossip pruned = updatedGossip.pruneTombstones(
                 System.currentTimeMillis() - settings.PruneGossipTombstonesAfter.toMillis());
         if (pruned != latestGossip()) {
+            boolean startingExiting = canStartExiting()
+                    && pruned.member(selfUniqueAddress).status() == MemberStatus.Exiting;
+            if (startingExiting) {
+                exitingTasksInProgress = true;
+                if (coordShutdown.shutdownReason().isEmpty()) {
+                    log().info("Exiting (leader), starting coordinated shutdown");
+                }
+                coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason.INSTANCE, Optional.empty());
+            }
             updateLatestGossip(pruned);
-            publishMembershipState();
+            publishMembershipState(startingExiting);
             Set<Member> newlyExiting = changedMembers.stream()
                     .filter(m -> m.status() == MemberStatus.Exiting)
                     .collect(Collectors.toSet());
@@ -1300,8 +1315,17 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
     }
 
     private void publishMembershipState() {
+        publishMembershipState(false);
+    }
+
+    private void publishMembershipState(boolean completeSelfExiting) {
         cluster.readView().refresh(latestGossip(), selfUniqueAddress, selfDc);
-        publisher.tell(new InternalClusterAction.PublishChanges(membershipState), getSelf());
+        if (completeSelfExiting) {
+            publisher.tell(new InternalClusterAction.PublishChangesAndCompleteExiting(membershipState, selfExiting),
+                    getSelf());
+        } else {
+            publisher.tell(new InternalClusterAction.PublishChanges(membershipState), getSelf());
+        }
         if (settings.PublishStatsInterval.isPresent() && settings.PublishStatsInterval.get().isZero()) {
             publishInternalStats();
         }

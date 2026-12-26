@@ -30,6 +30,7 @@ public final class CoordinatedShutdownLeave extends AbstractActor {
     }
 
     private final Cluster cluster;
+    private ActorRef pendingReplyTo;
 
     /** 创建 {@link CoordinatedShutdownLeave} 的 {@link Props}。 */
     public static Props props(Cluster cluster) {
@@ -43,6 +44,10 @@ public final class CoordinatedShutdownLeave extends AbstractActor {
     @Override
     public void postStop() throws Exception {
         cluster.unsubscribe(getSelf());
+        if (pendingReplyTo != null) {
+            pendingReplyTo.tell(Done.done(), getSelf());
+            pendingReplyTo = null;
+        }
         super.postStop();
     }
 
@@ -50,12 +55,14 @@ public final class CoordinatedShutdownLeave extends AbstractActor {
     public Receive createReceive() {
         return receiveBuilder()
                 .match(LeaveReq.class, ignored -> {
+                    ActorRef replyTo = getSender();
+                    pendingReplyTo = replyTo;
                     cluster.leave(cluster.selfAddress());
                     cluster.subscribe(getSelf(),
                             ClusterEvent.MemberLeft.class,
                             ClusterEvent.MemberDowned.class,
                             ClusterEvent.MemberRemoved.class);
-                    getContext().become(waitingLeaveCompleted(getSender()));
+                    getContext().become(waitingLeaveCompleted(replyTo));
                 })
                 .build();
     }
@@ -63,18 +70,20 @@ public final class CoordinatedShutdownLeave extends AbstractActor {
     private Receive waitingLeaveCompleted(ActorRef replyTo) {
         return receiveBuilder()
                 .match(ClusterEvent.CurrentClusterState.class, s -> {
-                    if (s.members().isEmpty()) {
+                    Member self = null;
+                    for (Member m : s.members()) {
+                        if (m.uniqueAddress().equals(cluster.selfUniqueAddress())) {
+                            self = m;
+                            break;
+                        }
+                    }
+                    if (self == null
+                            || self.status() == MemberStatus.Leaving
+                            || self.status() == MemberStatus.Exiting
+                            || self.status() == MemberStatus.Down) {
                         done(replyTo);
                     } else {
-                        for (Member m : s.members()) {
-                            if (m.uniqueAddress().equals(cluster.selfUniqueAddress())
-                                    && (m.status() == MemberStatus.Leaving
-                                    || m.status() == MemberStatus.Exiting
-                                    || m.status() == MemberStatus.Down)) {
-                                done(replyTo);
-                                break;
-                            }
-                        }
+                        cluster.leave(cluster.selfAddress());
                     }
                 })
                 .match(ClusterEvent.MemberLeft.class, ml -> {
@@ -96,6 +105,7 @@ public final class CoordinatedShutdownLeave extends AbstractActor {
     }
 
     private void done(ActorRef replyTo) {
+        pendingReplyTo = null;
         replyTo.tell(Done.done(), getSelf());
         getContext().stop(getSelf());
     }

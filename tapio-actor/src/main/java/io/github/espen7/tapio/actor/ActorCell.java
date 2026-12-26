@@ -475,13 +475,11 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
             checkReceiveTimeout(true);
             publishLifecycle("started (" + created + ")");
         } catch (InterruptedException error) {
-            setFailedFatally();
             failActor();
             Thread.currentThread().interrupt();
             throw new ActorInitializationException(self, "interruption during creation", error);
         } catch (Throwable error) {
             rethrowIfFatal(error);
-            if (actor() != null) setFailed(actor().self);
             failActor();
             if (error instanceof InstantiationException instantiation) {
                 throw new ActorInitializationException(self,
@@ -500,6 +498,23 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
 
     private void failActor() {
         if (actor() != null) {
+            if (actor() instanceof AbstractActorWithTimers owner) {
+                try {
+                    owner.getTimers().cancelAll();
+                } catch (Throwable e) {
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                        system.eventStream().publish(new Error(
+                                e, self.path().toString(), owner.getClass(),
+                                "timer cleanup failed during actor creation"));
+                    } else {
+                        if (!io.github.espen7.tapio.util.NonFatal.apply(e)) throw e;
+                        system.eventStream().publish(new Error(
+                                e, self.path().toString(), owner.getClass(),
+                                "timer cleanup failed during actor creation"));
+                    }
+                }
+            }
             clearActorFields();
             _actor = null;
         }
@@ -695,35 +710,37 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
     @InternalStableApi
     @Override
     public final void handleInvokeFailure(Iterable<ActorRef> childrenNotToSuspend, Throwable error) {
-        try {
-            suspendNonRecursive();
-            Set<ActorRef> skip = new HashSet<>();
-            childrenNotToSuspend.forEach(skip::add);
-            if (currentMessage != null && currentMessage.message() instanceof Failed failed
-                    && !isFailed()) {
-                setFailed(failed.child);
-                skip.add(failed.child);
-            } else if (!isFailed()) {
-                setFailed(self);
-            }
-            suspendChildren(skip);
-            Throwable failure = error instanceof InterruptedException
-                    ? new ActorInterruptedException(error) : error;
-            parent.sendSystemMessage(new Failed(self, failure, self.path().uid()));
-        } catch (Throwable e) {
-            rethrowIfFatal(e);
-            publishError(e, "emergency stop: exception in failure handling for " + error.getClass()
-                    + io.github.espen7.tapio.event.Logging.stackTraceFor(error));
+        if (!isFailed() && !childrenRefs().isTerminating()) {
             try {
-                for (ActorRef child : childrenRefs().children()) stop(child);
-            } finally {
-                finishTerminate();
+                suspendNonRecursive();
+                Set<ActorRef> skip = new HashSet<>();
+                childrenNotToSuspend.forEach(skip::add);
+                if (currentMessage != null && currentMessage.message() instanceof Failed failed
+                        && !isFailed()) {
+                    setFailed(failed.child);
+                    skip.add(failed.child);
+                } else if (!isFailed()) {
+                    setFailed(self);
+                }
+                suspendChildren(skip);
+                Throwable failure = error instanceof InterruptedException
+                        ? new ActorInterruptedException(error) : error;
+                parent.sendSystemMessage(new Failed(self, failure, self.path().uid()));
+            } catch (Throwable e) {
+                rethrowIfFatal(e);
+                publishError(e, "emergency stop: exception in failure handling for " + error.getClass()
+                        + io.github.espen7.tapio.event.Logging.stackTraceFor(error));
+                try {
+                    for (ActorRef child : childrenRefs().children()) stop(child);
+                } finally {
+                    finishTerminate();
+                }
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             }
-            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
         }
     }
 
-    private sealed interface FailedInfo permits NoFailedInfo, FailedRef, FailedFatally {
+    private sealed interface FailedInfo permits NoFailedInfo, FailedRef, FailedFatally, FailedFatallyRef {
     }
 
     private enum NoFailedInfo implements FailedInfo {
@@ -737,20 +754,29 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         INSTANCE
     }
 
+    private record FailedFatallyRef(ActorRef ref) implements FailedInfo {
+    }
+
     private boolean isFailed() {
-        return _failed instanceof FailedRef;
+        return _failed instanceof FailedRef || _failed instanceof FailedFatallyRef;
     }
 
     private boolean isFailedFatally() {
-        return _failed == FailedFatally.INSTANCE;
+        return _failed == FailedFatally.INSTANCE || _failed instanceof FailedFatallyRef;
     }
 
     private ActorRef perpetrator() {
-        return _failed instanceof FailedRef failed ? failed.ref() : null;
+        if (_failed instanceof FailedRef failed) return failed.ref();
+        if (_failed instanceof FailedFatallyRef failed) return failed.ref();
+        return null;
     }
 
     protected void setFailed(ActorRef perpetrator) {
-        if (!isFailedFatally()) _failed = new FailedRef(perpetrator);
+        if (_failed == FailedFatally.INSTANCE || _failed instanceof FailedFatallyRef) {
+            _failed = new FailedFatallyRef(perpetrator);
+        } else {
+            _failed = new FailedRef(perpetrator);
+        }
     }
 
     protected void setFailedFatally() {
@@ -758,7 +784,8 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
     }
 
     private void clearFailed() {
-        if (isFailed()) _failed = NoFailedInfo.INSTANCE;
+        if (_failed instanceof FailedRef) _failed = NoFailedInfo.INSTANCE;
+        else if (_failed instanceof FailedFatallyRef) _failed = FailedFatally.INSTANCE;
     }
 
     private void suspendNonRecursive() {
@@ -792,10 +819,10 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
     }
 
     private void faultResume(Throwable causedByFailure) {
-        if (actor() == null) {
+        if (childrenRefs().isNormal() && actor() == null && causedByFailure != null) {
             publishError(causedByFailure, "changing Resume into Create after " + causedByFailure);
             faultCreate();
-        } else if (isFailedFatally() && causedByFailure != null) {
+        } else if (childrenRefs().isNormal() && isFailedFatally() && causedByFailure != null) {
             publishError(causedByFailure, "changing Resume into Restart after " + causedByFailure);
             faultRecreate(causedByFailure);
         } else {
@@ -803,7 +830,12 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
             try {
                 resumeNonRecursive();
             } finally {
-                if (causedByFailure != null) clearFailed();
+                if (causedByFailure != null) {
+                    if (!childrenRefs().isTerminating()) clearFailed();
+                    if (currentMessage != null && currentMessage.message() instanceof Failed) {
+                        currentMessage = null;
+                    }
+                }
             }
             resumeChildren(causedByFailure, perpetrator);
         }
@@ -831,10 +863,12 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
     }
 
     private void faultRecreate(Throwable cause) {
-        if (actor() == null) {
+        if (!childrenRefs().isNormal()) {
+            faultResume(null);
+        } else if (actor() == null) {
             publishError(cause, "changing Recreate into Create after " + cause);
             faultCreate();
-        } else if (childrenRefs().isNormal()) {
+        } else {
             Actor failedActor = actor();
             publishLifecycle("restarting");
             try {
@@ -852,8 +886,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
                 clearActorFields();
             }
             if (!setChildrenTerminationReason(new ChildrenContainer.Recreation(cause))) finishRecreate(cause);
-        } else {
-            faultResume(null);
+            else if (!isFailed()) setFailed(self);
         }
     }
 
@@ -878,6 +911,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
             Actor freshActor = newActor();
             freshActor.aroundPostRestart(cause);
             checkReceiveTimeout(true);
+            if (isFailedFatally()) _failed = NoFailedInfo.INSTANCE;
             publishLifecycle("restarted");
             for (ActorRef child : survivors) {
                 if (child instanceof InternalActorRef internalChild) {
@@ -923,17 +957,20 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         if (child == null) {
             system.eventStream().publish(new Debug(self.path().toString(), actorClass(),
                     "dropping Failed(" + failed.cause + ") from unknown child " + failed.child));
+            currentMessage = null;
             return;
         }
         if (child.uid() != failed.uid) {
             system.eventStream().publish(new Debug(self.path().toString(), actorClass(),
                     "dropping Failed(" + failed.cause + ") from old child " + failed.child
                             + " (uid=" + child.uid() + " != " + failed.uid + ")"));
+            currentMessage = null;
             return;
         }
         if (!actor().supervisorStrategy().handleFailure(this, failed.child, failed.cause, child, childrenRefs().stats())) {
             ActorCell.<RuntimeException>throwUnchecked(failed.cause);
         }
+        currentMessage = null;
     }
 
     @SuppressWarnings("unchecked")

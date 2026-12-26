@@ -80,9 +80,14 @@ public final class DDataShardCoordinator extends ShardCoordinator {
                 .match(Replicator.GetFailure.class, gf ->
                         replicator.tell(new Replicator.Get<>(stateKey, readConsistency, Optional.empty()), getSelf()))
                 .match(RememberEntitiesStore.CoordinatorStore.RememberedShards.class, rs -> {
-                    unallocatedToRestart.addAll(rs.shards());
-                    if (stateInitialized) {
-                        restartRememberedShards();
+                    if (!rs.shards().isEmpty()) {
+                        if (stateInitialized) {
+                            state = mergeRememberedShards(state, rs.shards());
+                            unallocatedToRestart.addAll(state.unallocatedShards());
+                            restartRememberedShards();
+                        } else {
+                            unallocatedToRestart.addAll(rs.shards());
+                        }
                     }
                 })
                 .match(Internal.Terminate.class, msg -> getContext().stop(getSelf()))

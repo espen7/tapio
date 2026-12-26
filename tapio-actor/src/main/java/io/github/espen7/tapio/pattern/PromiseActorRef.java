@@ -164,6 +164,11 @@ public final class PromiseActorRef extends MinimalActorRef {
         }
     }
 
+    private void deadLetterReply(Object message, ActorRef sender) {
+        provider.deadLetters().tell(
+                new DeadLetter(message, sender == noSender ? provider.deadLetters() : sender, this), sender);
+    }
+
     /**
      * 尝试用回复完成 ask。迟到或重复的回复交给 dead letters。
      *
@@ -175,8 +180,7 @@ public final class PromiseActorRef extends MinimalActorRef {
     public void tell(Object message, ActorRef sender) {
         Object current = state;
         if (current == Stopped || current instanceof StoppedWithPath) {
-            provider.deadLetters().tell(
-                    new DeadLetter(message, sender == noSender ? provider.deadLetters() : sender, this), sender);
+            deadLetterReply(message, sender);
             onComplete(message, true);
         } else {
             if (message == null) throw new InvalidMessageException("Message is null");
@@ -185,7 +189,7 @@ public final class PromiseActorRef extends MinimalActorRef {
                 case Status.Failure failure -> result.completeExceptionally(failure.cause());
                 default -> result.complete(message);
             };
-            if (!completed) provider.deadLetters().tell(message, ActorRef.noSender);
+            if (!completed) deadLetterReply(message, sender);
             onComplete(message, !completed);
         }
     }

@@ -95,11 +95,27 @@ public final class ProtocolStateActor
         }
     }
 
+    private CompletableFuture<AssociationHandle> outboundAssociateFuture;
+
     /**
      * 协议状态机内部携带的数据密封基接口。
      */
     public sealed interface ProtocolStateData permits InitialProtocolStateData,
-            OutboundUnderlyingAssociated, AssociatedWaitHandler, ListenerReady {
+            OutboundUnderlyingAssociated, InboundAssociateRetry, AssociatedWaitHandler, ListenerReady {
+    }
+
+    /** 入站收到 Associate 后底层繁忙、正在重试发送 Associate 应答的状态数据。 */
+    public record InboundAssociateRetry(
+            Transport.AssociationEventListener associationListener,
+            AssociationHandle wrappedHandle,
+            TapioPduCodec.HandshakeInfo handshakeInfo) implements ProtocolStateData {
+    }
+
+    private static final class RetryInboundAssociate implements NoSerializationVerificationNeeded {
+        private static final RetryInboundAssociate INSTANCE = new RetryInboundAssociate();
+
+        private RetryInboundAssociate() {
+        }
     }
 
     /** 初始状态数据标记子接口。 */
@@ -197,15 +213,15 @@ public final class ProtocolStateActor
 
         switch (initialData) {
             case OutboundUnassociated d -> {
-                CompletionStage<Object> assocFuture = d.transport().associate(d.remoteAddress())
-                        .thenApply(h -> (Object) new Handle(h));
+                CompletionStage<AssociationHandle> rawAssoc = d.transport().associate(d.remoteAddress());
+                this.outboundAssociateFuture = rawAssoc.toCompletableFuture();
+                CompletionStage<Object> assocFuture = rawAssoc.thenApply(h -> (Object) new Handle(h));
                 Patterns.pipe(assocFuture, getContext().dispatcher()).to(getSelf());
                 startWith(AssociationState.Closed, d);
             }
             case InboundUnassociated d -> {
                 d.wrappedHandle().readHandlerPromise()
                         .complete(new AssociationHandle.ActorHandleEventListener(getSelf()));
-                initHandshakeTimer();
                 startWith(AssociationState.WaitHandshake, d);
             }
         }
@@ -234,13 +250,37 @@ public final class ProtocolStateActor
                                 ASSOCIATE_RETRY_KEY,
                                 h,
                                 RARP.INSTANCE.get(getContext().getSystem()).provider().remoteSettings().BackoffPeriod);
+                        return stay().using(new OutboundUnderlyingAssociated(u.statusPromise(), wrappedHandle));
+                    }
+                    if (data instanceof OutboundUnderlyingAssociated assoc) {
+                        if (sendAssociate(h.handle(), localHandshakeInfo)) {
+                            failureDetector.heartbeat();
+                            initHeartbeatTimer();
+                            return goTo(AssociationState.WaitHandshake);
+                        }
+                        startSingleTimer(
+                                ASSOCIATE_RETRY_KEY,
+                                h,
+                                RARP.INSTANCE.get(getContext().getSystem()).provider().remoteSettings().BackoffPeriod);
                         return stay();
+                    }
+                    return stay();
+                })
+                .matchEvent(AssociationHandle.Disassociated.class, (dis, data) -> {
+                    if (data instanceof OutboundUnderlyingAssociated) {
+                        return stop(new FSM.Failure(dis.info()));
                     }
                     return stay();
                 })
                 .matchEvent(ActorTransportAdapter.DisassociateUnderlying.class, (dis, data) -> stop())
                 .matchEvent(HandshakeTimer.class, (t, data) -> {
                     if (data instanceof OutboundUnassociated u) {
+                        String errMsg = "No response from remote for outbound association. "
+                                + "Associate timed out after [" + settings.HandshakeTimeout.toMillis() + " ms].";
+                        u.statusPromise().completeExceptionally(new TimeoutException(errMsg));
+                        return stop(new FSM.Failure(new TimeoutReason(errMsg)));
+                    }
+                    if (data instanceof OutboundUnderlyingAssociated u) {
                         String errMsg = "No response from remote for outbound association. "
                                 + "Associate timed out after [" + settings.HandshakeTimeout.toMillis() + " ms].";
                         u.statusPromise().completeExceptionally(new TimeoutException(errMsg));
@@ -255,6 +295,26 @@ public final class ProtocolStateActor
                         (dis, data) -> stop(new FSM.Failure(dis.info())))
                 .matchEvent(AssociationHandle.InboundPayload.class,
                         (ip, data) -> handleWaitHandshakePayload(ip, data))
+                .matchEvent(RetryInboundAssociate.class, (r, data) -> {
+                    if (data instanceof InboundAssociateRetry retry) {
+                        if (sendAssociate(retry.wrappedHandle(), localHandshakeInfo)) {
+                            failureDetector.heartbeat();
+                            initHeartbeatTimer();
+                            cancelTimer(HANDSHAKE_TIMER_KEY);
+                            return goTo(AssociationState.Open).using(new AssociatedWaitHandler(
+                                    notifyInboundHandler(
+                                            retry.wrappedHandle(), retry.handshakeInfo(), retry.associationListener()),
+                                    retry.wrappedHandle(),
+                                    new ArrayDeque<>()));
+                        }
+                        startSingleTimer(
+                                ASSOCIATE_RETRY_KEY,
+                                RetryInboundAssociate.INSTANCE,
+                                RARP.INSTANCE.get(getContext().getSystem()).provider().remoteSettings().BackoffPeriod);
+                        return stay();
+                    }
+                    return stay();
+                })
                 .matchEvent(HeartbeatTimer.class, (t, data) -> {
                     if (data instanceof OutboundUnderlyingAssociated assoc) {
                         return handleTimers(assoc.wrappedHandle());
@@ -345,14 +405,20 @@ public final class ProtocolStateActor
                 case TapioPduCodec.Disassociate dis -> stop(new FSM.Failure(dis.reason()));
                 case TapioPduCodec.Associate assoc -> {
                     TapioPduCodec.HandshakeInfo info = assoc.info();
-                    sendAssociate(wrappedHandle, localHandshakeInfo);
-                    failureDetector.heartbeat();
-                    initHeartbeatTimer();
-                    cancelTimer(HANDSHAKE_TIMER_KEY);
-                    yield goTo(AssociationState.Open).using(new AssociatedWaitHandler(
-                            notifyInboundHandler(wrappedHandle, info, associationHandler),
-                            wrappedHandle,
-                            new ArrayDeque<>()));
+                    if (sendAssociate(wrappedHandle, localHandshakeInfo)) {
+                        failureDetector.heartbeat();
+                        initHeartbeatTimer();
+                        cancelTimer(HANDSHAKE_TIMER_KEY);
+                        yield goTo(AssociationState.Open).using(new AssociatedWaitHandler(
+                                notifyInboundHandler(wrappedHandle, info, associationHandler),
+                                wrappedHandle,
+                                new ArrayDeque<>()));
+                    }
+                    startSingleTimer(
+                            ASSOCIATE_RETRY_KEY,
+                            RetryInboundAssociate.INSTANCE,
+                            RARP.INSTANCE.get(getContext().getSystem()).provider().remoteSettings().BackoffPeriod);
+                    yield stay().using(new InboundAssociateRetry(associationHandler, wrappedHandle, info));
                 }
                 default -> {
                     if (log.isDebugEnabled()) {
@@ -463,6 +529,14 @@ public final class ProtocolStateActor
                         ? disassociateException(info)
                         : new TapioProtocolException("Transport disassociated before handshake finished");
                 u.statusPromise().completeExceptionally(cause);
+                if (outboundAssociateFuture != null) {
+                    String disReason = disassociationReason(reason);
+                    outboundAssociateFuture.thenAccept(handle -> {
+                        if (handle != null) {
+                            handle.disassociate(disReason, log);
+                        }
+                    });
+                }
             }
             case OutboundUnderlyingAssociated out -> {
                 Exception cause;
@@ -498,6 +572,8 @@ public final class ProtocolStateActor
             }
             case InboundUnassociated in ->
                     in.wrappedHandle().disassociate(disassociationReason(reason), log);
+            case InboundAssociateRetry retry ->
+                    retry.wrappedHandle().disassociate(disassociationReason(reason), log);
         }
     }
 

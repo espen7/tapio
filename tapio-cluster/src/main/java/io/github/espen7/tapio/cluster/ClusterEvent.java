@@ -287,7 +287,7 @@ public final class ClusterEvent {
         Gossip newGossip = newState.latestGossip();
         Reachability newReach = newState.dcReachabilityNoOutsideNodes();
         List<ReachableMember> events = new ArrayList<>();
-        for (UniqueAddress node : oldState.dcReachabilityNoOutsideNodes().allUnreachable()) {
+        for (UniqueAddress node : oldState.dcReachabilityNoOutsideNodes().allUnreachableOrTerminated()) {
             if (newGossip.hasMember(node) && newReach.isReachable(node)
                     && !node.equals(newState.selfUniqueAddress())) {
                 events.add(new ReachableMember(newGossip.member(node)));
@@ -299,14 +299,12 @@ public final class ClusterEvent {
     /** INTERNAL API：判断从本节点视角看目标数据中心是否完全可达。 */
     @InternalApi
     public static boolean isDataCenterReachable(MembershipState state, String otherDc) {
-        Set<UniqueAddress> unrelatedDcNodes = new HashSet<>();
-        for (Member m : state.latestGossip().members()) {
-            if (!m.dataCenter().equals(otherDc) && !m.dataCenter().equals(state.selfDc())) {
-                unrelatedDcNodes.add(m.uniqueAddress());
+        for (UniqueAddress node : state.dcReachabilityWithoutObservationsWithin().allUnreachableOrTerminated()) {
+            if (state.latestGossip().member(node).dataCenter().equals(otherDc)) {
+                return false;
             }
         }
-        Reachability reachabilityForOtherDc = state.dcReachabilityWithoutObservationsWithin().remove(unrelatedDcNodes);
-        return reachabilityForOtherDc.allUnreachable().isEmpty();
+        return true;
     }
 
     /** INTERNAL API：计算新旧成员状态之间变为不可达的数据中心事件。 */

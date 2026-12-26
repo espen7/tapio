@@ -68,6 +68,10 @@ public final class ClusterDomainEventPublisher extends AbstractActor
     @Override
     public Receive createReceive() {
         return receiveBuilder()
+                .match(InternalClusterAction.PublishChangesAndCompleteExiting.class, pc -> {
+                    publishChanges(pc.state());
+                    pc.selfExiting().complete(io.github.espen7.tapio.Done.done());
+                })
                 .match(InternalClusterAction.PublishChanges.class, pc -> publishChanges(pc.state()))
                 .match(ClusterEvent.CurrentInternalStats.class, this::publishInternalStats)
                 .match(InternalClusterAction.SendCurrentClusterState.class,

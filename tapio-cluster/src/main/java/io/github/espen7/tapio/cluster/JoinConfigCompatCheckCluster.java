@@ -32,11 +32,8 @@ public final class JoinConfigCompatCheckCluster extends JoinConfigCompatChecker 
 
     @Override
     public ConfigValidation check(Config toCheck, Config actualConfig) {
-        String toCheckDowningProvider = toCheck.getString(DOWNING_PROVIDER_PATH);
-        String actualDowningProvider = actualConfig.getString(DOWNING_PROVIDER_PATH);
-        ConfigValidation downingProviderResult = toCheckDowningProvider.equals(actualDowningProvider)
-                ? Valid.INSTANCE
-                : JoinConfigCompatChecker.checkEquality(List.of(DOWNING_PROVIDER_PATH), toCheck, actualConfig);
+        ConfigValidation downingProviderResult =
+                JoinConfigCompatChecker.fullMatch(List.of(DOWNING_PROVIDER_PATH), toCheck, actualConfig);
 
         ConfigValidation sbrStrategyResult = (toCheck.hasPath(SBR_STRATEGY_PATH)
                 && actualConfig.hasPath(SBR_STRATEGY_PATH))

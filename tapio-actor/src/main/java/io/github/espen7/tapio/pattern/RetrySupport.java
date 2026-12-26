@@ -123,7 +123,7 @@ public final class RetrySupport {
         try {
             current = attempt.get();
             if (current == null) {
-                current = CompletableFuture.completedFuture(null);
+                current = CompletableFuture.failedFuture(new NullPointerException("attempt returned null"));
             }
         } catch (Throwable error) {
             if (!NonFatal.apply(error)) {

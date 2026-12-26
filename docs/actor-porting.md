@@ -1,6 +1,6 @@
 # Actor 源码移植记录
 
-移植对照基线为 Pekko commit `d7e421a2d03c1e5d8f52efa33c1137308dd8963e`。Java 包前缀为
+移植对照基线为 Pekko commit `2119e6719a5f2e98878ec4bab3faea247c8a64bb`（从 `d7e421a2d03c1e5d8f52efa33c1137308dd8963e` 同步更新）。Java 包前缀为
 `io.github.espen7.tapio`，相对包路径、class 名称和 method 名称尽量与 Pekko 一致。
 `ActorPath.Scheme` 统一提供 `tapio` ActorPath scheme 和 runtime 配置根；内部 `@InternalApi` 常量类 `io.github.espen7.tapio.actor.ConfigKeys` 集中收口 `tapio.*` 配置路径常量（Pekko 上游在各处直接内联 `"pekko.*"` 字符串，此常量表仅作 Java 侧内部配置键管理，不构成对外 Pekko 契约）。
 本记录按迁移批次更新；“本批对账完成”只表示所列契约已有实现和定向测试，不代表整个 Classic Actor
@@ -484,7 +484,7 @@ logging filter 和启动时配置日志仍未移植；serialization 不在当前
 - `ActorPath.toStringWithoutAddress` 只返回 path elements，不包含 address。
 
 Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.0 许可证。固定源码位于
-[Pekko actor/src/main](https://github.com/apache/pekko/tree/d7e421a2d03c1e5d8f52efa33c1137308dd8963e/actor/src/main)。
+[Pekko actor/src/main](https://github.com/apache/pekko/tree/2119e6719a5f2e98878ec4bab3faea247c8a64bb/actor/src/main)。
 
 ## Extension、DynamicAccess 与虚拟线程执行器
 
@@ -565,3 +565,13 @@ Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.
   - 已接入 SBR `LeaseMajority`（`lease-majority` 策略）、`ClusterSingletonManager` 的 `use-lease`、`Shard` 的分片级 `use-lease` 及 `ClusterSharding` 的协调器单例配置；具体第三方存储后端（如 Kubernetes Lease）由应用或后续发现模块提供。
 - **`tapio-discovery`**：
   - 移植 `Discovery`、`ServiceDiscovery`、`Lookup`、`ConfigServiceDiscovery`（`tapio.discovery.method = "config"`）与 `AggregateServiceDiscovery`（对应 `pekko/discovery`，不包含属于 `pekko-management` 的 `kubernetes-api` 与 `ClusterBootstrap`）。
+
+## 上游基线同步（`d7e421a2d0` → `2119e6719a`）
+
+- **`tapio-actor`**：对齐 `ActorCell` 故障处理状态机（`#4022`/`#4028`/`#4029`/`#4330`/`#4515`：保留 `FailedFatallyRef`、恢复 `handleInvokeFailure` 外层守卫、创建/`preStart` 失败先取消 `TimerScheduler`、清理已处理的 `Failed` 信封、成功重启清除 `FailedFatally`、允许中断创建重试）、`SupervisorStrategy.windowMillis` 亚毫秒正窗口保底 1ms（`d52d26001b`）、`PromiseActorRef` 竞争回复死信保留收件地址（`7a42ff2da6`）、`Dispatcher` 拒绝 mailbox 后定时器退避重试（`#4395`）、`WildcardIndex` 后缀通配符修复与回溯（`#4461`）、`RetrySupport` `attempt` 返回 `null` 失败处理（`#4414`）及 `ReceiveTimeout` 实现 `NoSerializationVerificationNeeded`（`#4326`）。
+- **`tapio-discovery`**：`Lookup` 新增 `discardCache` 字段与 `withDiscardCache()`（`#4482`）。
+- **`tapio-cluster`**：对齐 `MembershipState.leaderOf` 排除 Down 观测者（`#4540`）与 `isGossipSpeedupNeeded`（`#4452`）、`ClusterEvent` 终端节点可达性判断（`#4452`）、`CoordinatedShutdownLeave` 成员缺失完成/重发/stop 兜底（`#4533`）、`ClusterCoreDaemon` 与 `ClusterDomainEventPublisher` 本地 Exiting 发布顺序与 `WaitForExiting`/`exitingTasksCompleted` 守卫（`#4032`/`#4534`）以及配置兼容性检查异常兜底与 `filterRequiredKeys`（`#4443`）。
+- **`tapio-distributed-data`**：对齐 `ORSet.pruningCleanup` 移除空 dot（`#4475`）、`Replicator.receiveStatus` 畸形分片防御（`#4413`）、`DataEnvelope` 过期前最终清理及 delta 清理/非因果回退全量/`NoDeltaPlaceholder` 作废旧 delta（`#4475`/`#4535`）。
+- **`tapio-remote`**：对齐 `EndpointManager` 先校验 quarantine 与 stale-UID fencing 再走只读 `TakeOver`（`#4494`/`#4495`/`#4531`）、`ReliableDeliverySupervisor` gated 读控制（`#4502`）、`EndpointWriter` `TakeOver` 等待旧 reader 终止并补齐读控制 FIFO 缓冲（`#4501`/`#4502`）、`ProtocolStateActor` 句柄泄漏防护与入站 `Associate` 重试（`#4425`）。
+- **`tapio-cluster-sharding`**：对齐 `ClusterShardingSettings` 非正 `buffer-size` 校验（`#4419`）、`Shard` `parsePassivationStopTimeout`、`cancelPendingRestart` 取消过期重启定时器（`#4345`）、`PassivationStopTimeoutForEntity` 与 `awaitingHandOffStopper` `LeaseLost` 先回复 `ShardStopped`（`#4364`/`#4517`）、`ShardCoordinator`/`DDataShardCoordinator` `mergeRememberedShards`（`#4366`）以及 `ShardRegion` `handingOff` 防护（`#4364`）。
+- **`tapio-cluster-tools`**：对齐 `ClusterSingletonManager` `ACQUIRING_LEASE` 状态机、`leaseAcquireAttempt` 代次隔离、`pendingLeaseReleases` 串行释放等待与离开状态时释放延迟获租的 lease（`#3790`/`#3838`），同步修复原 `START`/`YOUNGER` 申请 lease 未切换状态导致的误释放问题。
