@@ -18,13 +18,16 @@ import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSelection;
 import io.github.espen7.tapio.actor.Address;
 import io.github.espen7.tapio.actor.Cancellable;
+import io.github.espen7.tapio.actor.Deploy;
 import io.github.espen7.tapio.actor.Identify;
 import io.github.espen7.tapio.actor.Props;
+import io.github.espen7.tapio.actor.RootActorPath;
 import io.github.espen7.tapio.actor.Terminated;
 import io.github.espen7.tapio.cluster.Cluster;
 import io.github.espen7.tapio.cluster.ClusterEvent;
 import io.github.espen7.tapio.cluster.Member;
 import io.github.espen7.tapio.cluster.MemberStatus;
+import io.github.espen7.tapio.dispatch.Dispatchers;
 import io.github.espen7.tapio.dispatch.RequiresMessageQueue;
 import io.github.espen7.tapio.dispatch.UnboundedMessageQueueSemantics;
 
@@ -73,7 +76,9 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
      */
     public static Props props(String singletonManagerPath, ClusterSingletonProxySettings settings) {
         return Props.create(ClusterSingletonProxy.class,
-                () -> new ClusterSingletonProxy(singletonManagerPath, settings));
+                        () -> new ClusterSingletonProxy(singletonManagerPath, settings))
+                .withDispatcher(Dispatchers.InternalDispatcherId)
+                .withDeploy(Deploy.local);
     }
 
     private ClusterSingletonProxy(String singletonManagerPath, ClusterSingletonProxySettings settings) {
@@ -84,7 +89,7 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
 
     @Override
     public void preStart() {
-        cluster.subscribe(getSelf(), ClusterEvent.SubscriptionInitialStateMode.InitialStateAsEvents,
+        cluster.subscribe(getSelf(), ClusterEvent.SubscriptionInitialStateMode.InitialStateAsSnapshot,
                 ClusterEvent.MemberEvent.class);
     }
 
@@ -100,6 +105,7 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
     @Override
     public Receive createReceive() {
         return receiveBuilder()
+                .match(ClusterEvent.CurrentClusterState.class, this::onSnapshot)
                 .match(ClusterEvent.MemberUp.class, e -> track(e.member()))
                 .match(ClusterEvent.MemberExited.class, e -> untrack(e.member()))
                 .match(ClusterEvent.MemberRemoved.class, e -> {
@@ -157,15 +163,25 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
         }
     }
 
+    private void onSnapshot(ClusterEvent.CurrentClusterState snapshot) {
+        membersByAge.clear();
+        for (Member m : snapshot.members()) {
+            if (matchesRole(m) && m.dataCenter().equals(cluster.selfDataCenter())
+                    && (m.status() == MemberStatus.Up || m.status() == MemberStatus.Leaving)) {
+                membersByAge.add(m);
+            }
+        }
+        if (!membersByAge.isEmpty()) {
+            identify();
+        }
+    }
+
     private void untrack(Member m) {
         if (!matchesRole(m)) {
             return;
         }
         Member prevOldest = membersByAge.isEmpty() ? null : membersByAge.first();
         membersByAge.removeIf(existing -> existing.uniqueAddress().equals(m.uniqueAddress()));
-        if (m.status() == MemberStatus.Up) {
-            membersByAge.add(m);
-        }
         Member newOldest = membersByAge.isEmpty() ? null : membersByAge.first();
         if (newOldest == null) {
             singleton = null;
@@ -195,7 +211,14 @@ public final class ClusterSingletonProxy extends AbstractLoggingActor
             return;
         }
         Address oldestAddr = membersByAge.first().address();
-        String path = oldestAddr + singletonManagerPath + "/" + settings.singletonName();
+        String rel = singletonManagerPath.startsWith("/") ? singletonManagerPath.substring(1) : singletonManagerPath;
+        io.github.espen7.tapio.actor.ActorPath path = new RootActorPath(oldestAddr);
+        for (String elem : rel.split("/")) {
+            if (!elem.isEmpty()) {
+                path = path.child(elem);
+            }
+        }
+        path = path.child(settings.singletonName());
         ActorSelection sel = getContext().actorSelection(path);
         sel.tell(new Identify(identifyId), getSelf());
     }

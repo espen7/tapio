@@ -97,6 +97,9 @@ public final class OnMemberStatusChangedListener extends AbstractLoggingActor {
         try {
             callback.run();
         } catch (Throwable t) {
+            if (!io.github.espen7.tapio.util.NonFatal.apply(t)) {
+                io.github.espen7.tapio.actor.ActorCell.throwUnchecked(t);
+            }
             log().error(t, "[On{}] callback failed with [{}]", channel.getSimpleName(), t.getMessage());
         } finally {
             getContext().stop(getSelf());

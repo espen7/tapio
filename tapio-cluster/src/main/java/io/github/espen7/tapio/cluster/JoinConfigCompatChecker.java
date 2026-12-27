@@ -58,7 +58,11 @@ public abstract class JoinConfigCompatChecker {
     public static ConfigValidation exists(List<String> requiredKeys, Config toCheck) {
         List<String> missing = new ArrayList<>();
         for (String key : requiredKeys) {
-            if (!toCheck.hasPath(key)) {
+            try {
+                if (!toCheck.hasPath(key) || toCheck.getValue(key).valueType() == ConfigValueType.OBJECT) {
+                    missing.add(key + " is missing");
+                }
+            } catch (ConfigException.BadPath | ConfigException.NotResolved ignored) {
                 missing.add(key + " is missing");
             }
         }
@@ -126,8 +130,14 @@ public abstract class JoinConfigCompatChecker {
     public static Config filterWithKeys(List<String> requiredKeys, Config config) {
         Map<String, ConfigValue> filtered = new HashMap<>();
         for (String key : requiredKeys) {
-            if (config.hasPath(key)) {
-                filtered.put(key, config.getValue(key));
+            try {
+                if (config.hasPath(key)) {
+                    ConfigValue value = config.getValue(key);
+                    if (value.valueType() != ConfigValueType.OBJECT) {
+                        filtered.put(key, value);
+                    }
+                }
+            } catch (ConfigException.BadPath | ConfigException.NotResolved ignored) {
             }
         }
         return ConfigFactory.parseMap(filtered);

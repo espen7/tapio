@@ -132,7 +132,16 @@ public final class VersionVector implements ReplicatedData, ReplicatedDataSerial
         }
         TreeMap<UniqueAddress, Long> merged = new TreeMap<>(this.versions);
         for (Map.Entry<UniqueAddress, Long> e : that.versions.entrySet()) {
-            merged.merge(e.getKey(), e.getValue(), Math::max);
+            UniqueAddress node = e.getKey();
+            long v = e.getValue();
+            Long current = merged.get(node);
+            if (current == null) {
+                if (v != 0L) {
+                    merged.put(node, v);
+                }
+            } else if (v > current) {
+                merged.put(node, v);
+            }
         }
         return new VersionVector(merged);
     }
@@ -142,39 +151,54 @@ public final class VersionVector implements ReplicatedData, ReplicatedDataSerial
         return merge((VersionVector) that);
     }
 
-    /** 比较两个版本向量的因果偏序关系。 */
+    /** 比较两个版本向量的因果偏序关系（基于有序键双指针扫描，严格区分缺失键与 0L/负值）。 */
     public Ordering compareTo(VersionVector that) {
         if (this == that) {
             return Ordering.Same;
         }
-        boolean thisGreater = false;
-        boolean thatGreater = false;
-        for (Map.Entry<UniqueAddress, Long> e : this.versions.entrySet()) {
-            long otherVal = that.versions.getOrDefault(e.getKey(), 0L);
-            if (e.getValue() > otherVal) {
-                thisGreater = true;
-            } else if (e.getValue() < otherVal) {
-                thatGreater = true;
+        java.util.Iterator<Map.Entry<UniqueAddress, Long>> it1 = this.versions.entrySet().iterator();
+        java.util.Iterator<Map.Entry<UniqueAddress, Long>> it2 = that.versions.entrySet().iterator();
+        Map.Entry<UniqueAddress, Long> e1 = it1.hasNext() ? it1.next() : null;
+        Map.Entry<UniqueAddress, Long> e2 = it2.hasNext() ? it2.next() : null;
+        Ordering cmp = Ordering.Same;
+        while (e1 != null || e2 != null) {
+            if (e1 == null) {
+                return cmp == Ordering.After ? Ordering.Concurrent : Ordering.Before;
             }
-            if (thisGreater && thatGreater) {
-                return Ordering.Concurrent;
+            if (e2 == null) {
+                return cmp == Ordering.Before ? Ordering.Concurrent : Ordering.After;
             }
-        }
-        for (Map.Entry<UniqueAddress, Long> e : that.versions.entrySet()) {
-            if (!this.versions.containsKey(e.getKey()) && e.getValue() > 0L) {
-                thatGreater = true;
-                if (thisGreater) {
+            int keyCmp = e1.getKey().compareTo(e2.getKey());
+            if (keyCmp == 0) {
+                int valCmp = Long.compare(e1.getValue(), e2.getValue());
+                if (valCmp > 0) {
+                    if (cmp == Ordering.Before) {
+                        return Ordering.Concurrent;
+                    }
+                    cmp = Ordering.After;
+                } else if (valCmp < 0) {
+                    if (cmp == Ordering.After) {
+                        return Ordering.Concurrent;
+                    }
+                    cmp = Ordering.Before;
+                }
+                e1 = it1.hasNext() ? it1.next() : null;
+                e2 = it2.hasNext() ? it2.next() : null;
+            } else if (keyCmp < 0) {
+                if (cmp == Ordering.Before) {
                     return Ordering.Concurrent;
                 }
+                cmp = Ordering.After;
+                e1 = it1.hasNext() ? it1.next() : null;
+            } else {
+                if (cmp == Ordering.After) {
+                    return Ordering.Concurrent;
+                }
+                cmp = Ordering.Before;
+                e2 = it2.hasNext() ? it2.next() : null;
             }
         }
-        if (thisGreater) {
-            return Ordering.After;
-        }
-        if (thatGreater) {
-            return Ordering.Before;
-        }
-        return Ordering.Same;
+        return cmp;
     }
 
     @Override

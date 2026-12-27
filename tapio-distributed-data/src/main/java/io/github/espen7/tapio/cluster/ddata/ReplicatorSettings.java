@@ -122,10 +122,13 @@ public final class ReplicatorSettings {
         return result;
     }
 
-    /** 返回命名策略对应的 Replicator Actor 名称。 */
+    /** INTERNAL API：返回命名策略对应的 Replicator Actor 名称。 */
+    @InternalApi
     public static String name(ActorSystem system, Optional<String> role) {
         String base = system.settings().config().getString("tapio.cluster.distributed-data.name");
-        return role.filter(r -> !r.isEmpty()).map(r -> base + "-" + r).orElse(base);
+        return role.filter(r -> !r.isEmpty())
+                .map(r -> r + Character.toUpperCase(base.charAt(0)) + base.substring(1))
+                .orElse(base);
     }
 
     /** 返回单个角色（若配置了多个角色则返回其中一个，未配置则返回空字符串）。 */

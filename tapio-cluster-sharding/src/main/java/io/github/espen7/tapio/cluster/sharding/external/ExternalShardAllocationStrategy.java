@@ -16,6 +16,7 @@ import io.github.espen7.tapio.actor.AbstractActor;
 import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSystem;
 import io.github.espen7.tapio.actor.Address;
+import io.github.espen7.tapio.actor.ExtendedActorSystem;
 import io.github.espen7.tapio.actor.Props;
 import io.github.espen7.tapio.cluster.Cluster;
 import io.github.espen7.tapio.cluster.ddata.DistributedData;
@@ -80,15 +81,27 @@ public final class ExternalShardAllocationStrategy implements ShardAllocationStr
     private final ActorSystem system;
     private final String typeName;
     private final Duration timeout;
-    private final ActorRef stateActor;
+    private volatile ActorRef stateActor;
 
     private ExternalShardAllocationStrategy(ActorSystem system, String typeName, Duration timeout) {
         this.system = system;
         this.typeName = typeName;
         this.timeout = timeout;
-        this.stateActor = system.actorOf(
-                Props.create(DDataStateActor.class, () -> new DDataStateActor(typeName)),
-                "externalShardAllocation-" + typeName + "-" + java.util.UUID.randomUUID());
+        DistributedData.get(system);
+    }
+
+    @Override
+    public void start(ActorSystem actorSystem) {
+        if (this.stateActor == null) {
+            synchronized (this) {
+                if (this.stateActor == null) {
+                    ActorSystem target = actorSystem != null ? actorSystem : this.system;
+                    this.stateActor = ((ExtendedActorSystem) target).systemActorOf(
+                            Props.create(DDataStateActor.class, () -> new DDataStateActor(typeName)),
+                            "external-allocation-state-" + typeName);
+                }
+            }
+        }
     }
 
     public static ExternalShardAllocationStrategy create(ActorSystem system, String typeName) {

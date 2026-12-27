@@ -16,7 +16,6 @@ import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.annotation.InternalApi;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -24,7 +23,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 /**
- * INTERNAL API：最少分片分配与再平衡策略。
+ * INTERNAL API：基于绝对/相对上限的新版最少分片分配与再平衡策略。
  */
 @InternalApi
 public class LeastShardAllocationStrategy extends AbstractLeastShardAllocationStrategy {
@@ -34,80 +33,57 @@ public class LeastShardAllocationStrategy extends AbstractLeastShardAllocationSt
 
     private final int absoluteLimit;
     private final double relativeLimit;
-    private final int rebalanceThreshold;
-    private final int maxSimultaneousRebalance;
 
     /**
-     * 使用绝对/相对上限构造策略。
+     * 使用单轮绝对与相对再平衡上限构造策略。
+     *
+     * @param absoluteLimit 单轮最多再平衡的分片数量上限
+     * @param relativeLimit 单轮最多再平衡的分片占比上限
      */
     public LeastShardAllocationStrategy(int absoluteLimit, double relativeLimit) {
-        this(absoluteLimit, relativeLimit, 1, 3);
-    }
-
-    /**
-     * 使用显式阈值构造策略。
-     */
-    public LeastShardAllocationStrategy(
-            int absoluteLimit,
-            double relativeLimit,
-            int rebalanceThreshold,
-            int maxSimultaneousRebalance) {
         this.absoluteLimit = absoluteLimit;
         this.relativeLimit = relativeLimit;
-        this.rebalanceThreshold = Math.max(1, rebalanceThreshold);
-        this.maxSimultaneousRebalance = Math.max(1, maxSimultaneousRebalance);
     }
 
     @Override
     public CompletionStage<Set<String>> rebalance(
             Map<ActorRef, List<String>> currentShardAllocations,
             Set<String> rebalanceInProgress) {
-        if (!rebalanceInProgress.isEmpty() || currentShardAllocations.size() <= 1) {
+        if (!rebalanceInProgress.isEmpty()) {
             return EMPTY_REBALANCE_RESULT;
         }
-        List<RegionEntry> regionEntries = regionEntriesFor(currentShardAllocations);
-        if (!isAGoodTimeToRebalance(regionEntries)) {
-            return EMPTY_REBALANCE_RESULT;
-        }
-        List<RegionEntry> sortedEntries = new ArrayList<>(regionEntries);
+        List<RegionEntry> sortedEntries = new ArrayList<>(regionEntriesFor(currentShardAllocations));
         sortedEntries.sort(SHARD_SUITABILITY_ORDERING);
-
+        if (!isAGoodTimeToRebalance(sortedEntries)) {
+            return EMPTY_REBALANCE_RESULT;
+        }
         int numberOfShards = 0;
-        int activeRegions = 0;
         for (RegionEntry entry : sortedEntries) {
             numberOfShards += entry.shardIds().size();
-            if (!LEAVING_CLUSTER_STATUSES.contains(entry.member().status())) {
-                activeRegions++;
-            }
         }
-        if (activeRegions == 0 || numberOfShards == 0) {
+        int numberOfRegions = sortedEntries.size();
+        if (numberOfRegions == 0 || numberOfShards == 0) {
             return EMPTY_REBALANCE_RESULT;
         }
-
         int maxLimit = limit(numberOfShards);
-        int optimalPerRegion = numberOfShards / activeRegions + (numberOfShards % activeRegions == 0 ? 0 : 1);
+        int optimalPerRegion = numberOfShards / numberOfRegions + (numberOfShards % numberOfRegions == 0 ? 0 : 1);
 
         Set<String> result1 = rebalancePhase1(maxLimit, optimalPerRegion, sortedEntries);
         if (!result1.isEmpty()) {
             return CompletableFuture.completedFuture(result1);
         }
-        return CompletableFuture.completedFuture(rebalancePhase2(maxLimit, optimalPerRegion, sortedEntries));
+        return rebalancePhase2(maxLimit, optimalPerRegion, sortedEntries);
     }
 
     private int limit(int numberOfShards) {
-        if (absoluteLimit > 0) {
-            return Math.max(1, Math.min((int) (relativeLimit * numberOfShards), absoluteLimit));
-        }
-        return maxSimultaneousRebalance;
+        return Math.max(1, Math.min((int) (relativeLimit * numberOfShards), absoluteLimit));
     }
 
     private Set<String> rebalancePhase1(int maxLimit, int optimalPerRegion, List<RegionEntry> sortedEntries) {
         List<String> selected = new ArrayList<>();
         for (RegionEntry entry : sortedEntries) {
             List<String> shardIds = entry.shardIds();
-            if (LEAVING_CLUSTER_STATUSES.contains(entry.member().status())) {
-                selected.addAll(shardIds);
-            } else if (shardIds.size() > optimalPerRegion) {
+            if (shardIds.size() > optimalPerRegion) {
                 selected.addAll(shardIds.subList(0, shardIds.size() - optimalPerRegion));
             }
         }
@@ -116,28 +92,31 @@ public class LeastShardAllocationStrategy extends AbstractLeastShardAllocationSt
                 : Set.copyOf(selected.subList(0, Math.min(maxLimit, selected.size())));
     }
 
-    private Set<String> rebalancePhase2(int maxLimit, int optimalPerRegion, List<RegionEntry> sortedEntries) {
+    private CompletionStage<Set<String>> rebalancePhase2(
+            int maxLimit,
+            int optimalPerRegion,
+            List<RegionEntry> sortedEntries) {
         int countBelowOptimal = 0;
         for (RegionEntry entry : sortedEntries) {
-            if (!LEAVING_CLUSTER_STATUSES.contains(entry.member().status())) {
-                countBelowOptimal += Math.max(0, (optimalPerRegion - 1) - entry.shardIds().size());
-            }
+            countBelowOptimal += Math.max(0, (optimalPerRegion - 1) - entry.shardIds().size());
         }
-        int threshold = absoluteLimit > 0 ? 1 : rebalanceThreshold;
-        if (countBelowOptimal == 0 || (threshold > 1 && countBelowOptimal < threshold)) {
-            return Set.of();
+        if (countBelowOptimal == 0) {
+            return EMPTY_REBALANCE_RESULT;
         }
         List<String> selected = new ArrayList<>();
         for (RegionEntry entry : sortedEntries) {
-            if (!LEAVING_CLUSTER_STATUSES.contains(entry.member().status())
-                    && entry.shardIds().size() >= optimalPerRegion
-                    && !entry.shardIds().isEmpty()) {
+            if (entry.shardIds().size() >= optimalPerRegion && !entry.shardIds().isEmpty()) {
                 selected.add(entry.shardIds().getFirst());
             }
         }
         int cap = Math.min(countBelowOptimal, maxLimit);
         return selected.isEmpty()
-                ? Set.of()
-                : Set.copyOf(selected.subList(0, Math.min(cap, selected.size())));
+                ? EMPTY_REBALANCE_RESULT
+                : CompletableFuture.completedFuture(Set.copyOf(selected.subList(0, Math.min(cap, selected.size()))));
+    }
+
+    @Override
+    public String toString() {
+        return "LeastShardAllocationStrategy(" + absoluteLimit + "," + relativeLimit + ")";
     }
 }

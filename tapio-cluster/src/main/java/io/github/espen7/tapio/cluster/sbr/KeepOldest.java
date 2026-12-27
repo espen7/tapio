@@ -15,9 +15,13 @@ package io.github.espen7.tapio.cluster.sbr;
 import io.github.espen7.tapio.annotation.InternalApi;
 import io.github.espen7.tapio.cluster.Member;
 
+import io.github.espen7.tapio.cluster.MemberStatus;
+
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * INTERNAL API：保留最老（oldest）节点所在分区的 SBR 策略。
@@ -47,14 +51,54 @@ public final class KeepOldest extends DowningStrategy {
         boolean oldestReachable = oldest != null && reachableEligible.contains(oldest);
         int thisSide = reachableEligible.size();
         int otherSide = unreachableEligible.size();
-        if (downIfAlone) {
-            if (oldestReachable && thisSide == 1 && otherSide >= 2) {
+        return oldestDecision(oldestReachable, thisSide, otherSide);
+    }
+
+    private Decision oldestDecision(boolean oldestReachable, int thisSide, int otherSide) {
+        if (oldestReachable) {
+            if (downIfAlone && thisSide == 1 && otherSide >= 2) {
                 return Decision.DOWN_REACHABLE;
             }
-            if (!oldestReachable && otherSide == 1 && thisSide >= 2) {
-                return Decision.DOWN_UNREACHABLE;
+            return Decision.DOWN_UNREACHABLE;
+        }
+        if (downIfAlone && otherSide == 1 && thisSide >= 2) {
+            return Decision.DOWN_UNREACHABLE;
+        }
+        return Decision.DOWN_REACHABLE;
+    }
+
+    @Override
+    protected Decision decideMembershipChangeEdgeCase(Set<Member> members, Set<Member> unreachable) {
+        List<Member> ms = new ArrayList<>();
+        int thisSide = 0;
+        int otherSide = 0;
+        for (Member m : members) {
+            if (m.status() == MemberStatus.Down || m.status() == MemberStatus.Exiting) {
+                continue;
+            }
+            if (role().isPresent() && !m.hasRole(role().get())) {
+                continue;
+            }
+            boolean isJoining = m.status() == MemberStatus.Joining || m.status() == MemberStatus.WeaklyUp;
+            boolean isLeaving = m.status() == MemberStatus.Leaving;
+            if (!isJoining && !isLeaving) {
+                ms.add(m);
+                if (!unreachable.contains(m)) {
+                    thisSide++;
+                }
+            }
+            if (unreachable.contains(m) && (downIfAlone || !isJoining)) {
+                otherSide++;
             }
         }
-        return oldestReachable ? Decision.DOWN_UNREACHABLE : Decision.DOWN_REACHABLE;
+        if (ms.isEmpty()) {
+            return Decision.DOWN_ALL;
+        }
+        Member oldest = ms.stream()
+                .min(Comparator.comparingInt(Member::upNumber)
+                        .thenComparing((a, b) -> Member.ADDRESS_ORDERING.compare(a.address(), b.address())))
+                .orElse(null);
+        boolean oldestReachable = oldest != null && !unreachable.contains(oldest);
+        return oldestDecision(oldestReachable, thisSide, otherSide);
     }
 }

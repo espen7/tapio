@@ -120,6 +120,9 @@ public class JavaSerializer implements BaseSerializer {
             return bos.toByteArray();
         } catch (RuntimeException e) {
             throw e;
+        } catch (java.io.NotSerializableException e) {
+            io.github.espen7.tapio.actor.ActorCell.throwUnchecked(e);
+            return null;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } catch (Exception e) {
@@ -135,10 +138,8 @@ public class JavaSerializer implements BaseSerializer {
         } catch (NotSerializableException e) {
             throw e;
         } catch (Exception e) {
-            NotSerializableException nse = new NotSerializableException(
-                    "Java deserialization failed: " + e.getMessage());
-            nse.initCause(e);
-            throw nse;
+            io.github.espen7.tapio.actor.ActorCell.throwUnchecked(e);
+            return null;
         }
     }
 }

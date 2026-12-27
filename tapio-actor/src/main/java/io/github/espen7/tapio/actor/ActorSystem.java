@@ -169,6 +169,8 @@ public abstract class ActorSystem implements ActorRefFactory, AutoCloseable {
         public final boolean Daemonicity;
         /** 未捕获 fatal error 是否通过 {@code System.exit(-1)} 关闭 JVM，默认开启。 */
         public final boolean JvmExitOnFatalError;
+        /** 是否允许注册 JVM shutdown hook，默认开启。 */
+        public final boolean JvmShutdownHooks;
         /** CoordinatedShutdown 是否终止 ActorSystem，默认开启。 */
         public final boolean CoordinatedShutdownTerminateActorSystem;
         /** 调用 {@link ActorSystem#terminate()} 时是否运行 CoordinatedShutdown，默认开启。 */
@@ -220,11 +222,11 @@ public abstract class ActorSystem implements ActorRefFactory, AutoCloseable {
             DebugUnhandledMessage = config.getBoolean(ConfigKeys.ACTOR_DEBUG_UNHANDLED);
             DebugEventStream = config.getBoolean(ConfigKeys.ACTOR_DEBUG_EVENT_STREAM);
             SupervisorStrategyClass = config.getString(ConfigKeys.ACTOR_GUARDIAN_SUPERVISOR_STRATEGY);
-            UnstartedPushTimeout = Duration.ofMillis(config.getDuration(
-                    ConfigKeys.ACTOR_UNSTARTED_PUSH_TIMEOUT).toMillis());
+            UnstartedPushTimeout = config.getDuration(ConfigKeys.ACTOR_UNSTARTED_PUSH_TIMEOUT);
             SchedulerClass = config.getString(ConfigKeys.SCHEDULER_IMPLEMENTATION);
             Daemonicity = config.getBoolean(ConfigKeys.DAEMONIC);
             JvmExitOnFatalError = config.getBoolean(ConfigKeys.JVM_EXIT_ON_FATAL_ERROR);
+            JvmShutdownHooks = config.getBoolean(ConfigKeys.JVM_SHUTDOWN_HOOKS);
             CoordinatedShutdownTerminateActorSystem =
                     config.getBoolean(ConfigKeys.COORDINATED_SHUTDOWN_TERMINATE_ACTOR_SYSTEM);
             CoordinatedShutdownRunByActorSystemTerminate =

@@ -106,9 +106,12 @@ public final class WireFormats {
      * 远程节点地址线协议表示，对应 {@code WireFormats.AddressData}。
      */
     public static void writeAddressData(CodedOutputStream out, Address addr) throws IOException {
+        if (addr.host() == null || addr.port() == null) {
+            throw new IllegalArgumentException("Address must have host and port for wire encoding: [" + addr + "]");
+        }
         out.writeString(1, addr.system());
-        out.writeString(2, addr.host() == null ? "" : addr.host());
-        out.writeUInt32(3, addr.port() == null ? 0 : addr.port());
+        out.writeString(2, addr.host());
+        out.writeUInt32(3, addr.port());
         out.writeString(4, addr.protocol());
     }
 

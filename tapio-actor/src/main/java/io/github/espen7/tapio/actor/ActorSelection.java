@@ -67,7 +67,9 @@ public final class ActorSelection implements Serializable {
                 if (!uri.isAbsolute()) {
                     return rawPath.startsWith("/")
                             ? new ActorSelection(provider.rootGuardian(), elements.subList(1, elements.size()))
-                            : new ActorSelection(lookupRoot, elements);
+                            : (elements.getFirst().isEmpty()
+                                    ? new ActorSelection(provider.rootGuardian(), elements.subList(1, elements.size()))
+                                    : new ActorSelection(lookupRoot, elements));
                 }
                 Address address = ActorPath.address(uri);
                 if (address != null) {
@@ -136,12 +138,15 @@ public final class ActorSelection implements Serializable {
      * @return 解析结果，未找到或超时时以 {@link ActorNotFound} 失败
      */
     public CompletionStage<ActorRef> resolveOne(Duration timeout) {
-        return Patterns.ask(this, new Identify(null), timeout).handle((reply, failure) -> {
+        java.util.concurrent.CompletableFuture<ActorRef> p = new java.util.concurrent.CompletableFuture<>();
+        Patterns.ask(this, new Identify(null), timeout).whenComplete((reply, failure) -> {
             if (failure == null && reply instanceof ActorIdentity identity && identity.ref().isPresent()) {
-                return identity.ref().orElseThrow();
+                p.complete(identity.ref().orElseThrow());
+            } else {
+                p.completeExceptionally(new ActorNotFound(this));
             }
-            throw new ActorNotFound(this);
         });
+        return p;
     }
 
     @io.github.espen7.tapio.annotation.InternalApi

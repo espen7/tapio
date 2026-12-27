@@ -129,9 +129,6 @@ public final class Remoting extends RemoteTransport {
     public Address localAddressForRemote(Address remote) {
         Set<EndpointManager.TransportAddress> candidates = transportMapping.get(remote.protocol());
         if (candidates == null || candidates.isEmpty()) {
-            if (defaultAddress != null) {
-                return defaultAddress;
-            }
             throw new RemoteTransportException(
                     "No transport is loaded for protocol: [" + remote.protocol() + "]", null);
         }
@@ -195,7 +192,7 @@ public final class Remoting extends RemoteTransport {
             throw new RemoteTransportException("Startup timed out", e);
         } catch (Throwable e) {
             if (!NonFatal.apply(e)) {
-                throw (RuntimeException) e;
+                io.github.espen7.tapio.actor.ActorCell.throwUnchecked(e);
             }
             notifyError("Startup failed", e);
             if (e instanceof RuntimeException re) {

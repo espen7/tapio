@@ -86,12 +86,9 @@ public class ReplicatorMessageSerializer extends SerializerWithStringManifest im
         private B get(A a, int startPos) {
             int end = startPos + elements.length;
             lastUsed = System.nanoTime();
-            for (int i = startPos; i < end; i++) {
+            for (int i = startPos; end - i != 0; i++) {
                 Entry<A, B> x = elements[i & mask];
-                if (x == null) {
-                    return null;
-                }
-                if (x.key() == a) {
+                if (x != null && x.key() == a) {
                     return x.value();
                 }
             }

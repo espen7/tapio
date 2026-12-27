@@ -161,7 +161,13 @@ public final class TapioPduCodec {
             }
             if (cmdType != null) {
                 return switch (cmdType) {
-                    case ASSOCIATE -> new Associate(handshakeInfo);
+                    case ASSOCIATE -> {
+                        if (handshakeInfo == null) {
+                            throw new IllegalArgumentException(
+                                    "Invalid PDU: ASSOCIATE command missing handshakeInfo");
+                        }
+                        yield new Associate(handshakeInfo);
+                    }
                     case DISASSOCIATE -> new Disassociate(AssociationHandle.Unknown.INSTANCE);
                     case DISASSOCIATE_SHUTTING_DOWN -> new Disassociate(AssociationHandle.Shutdown.INSTANCE);
                     case DISASSOCIATE_QUARANTINED -> new Disassociate(AssociationHandle.Quarantined.INSTANCE);
@@ -261,7 +267,10 @@ public final class TapioPduCodec {
             String recipientPath = recipient.path().toSerializationFormat();
             String senderPath = null;
             if (senderOption.isPresent() && senderOption.get() != ActorRef.noSender) {
-                senderPath = Serialization.serializedActorPath(senderOption.get());
+                ActorRef senderRef = senderOption.get();
+                senderPath = senderRef.path().address().host() == null
+                        ? senderRef.path().toSerializationFormatWithAddress(localAddress)
+                        : Serialization.serializedActorPath(senderRef);
             }
             WireFormats.RemoteEnvelope env = new WireFormats.RemoteEnvelope(
                     recipientPath, serializedMessage, senderPath, seqOpt.map(SeqNo::rawValue).orElse(null));
@@ -341,13 +350,22 @@ public final class TapioPduCodec {
             if (envelope == null) {
                 return new DecodedContainer(ack, Optional.empty());
             }
-            InternalActorRef recipient = (InternalActorRef) provider.resolveActorRef(envelope.recipientPath());
+            Address recipientAddress = null;
+            try {
+                recipientAddress = io.github.espen7.tapio.actor.ActorPath.fromString(envelope.recipientPath()).address();
+            } catch (java.net.MalformedURLException ignored) {
+            }
+            InternalActorRef recipient = provider instanceof io.github.espen7.tapio.remote.RemoteActorRefProvider rarp
+                    ? rarp.resolveActorRefWithLocalAddress(envelope.recipientPath(), localAddress)
+                    : (InternalActorRef) provider.resolveActorRef(envelope.recipientPath());
             Optional<ActorRef> sender = envelope.senderPath() == null
                     ? Optional.empty()
-                    : Optional.of(provider.resolveActorRef(envelope.senderPath()));
+                    : Optional.of(provider instanceof io.github.espen7.tapio.remote.RemoteActorRefProvider rarp
+                            ? rarp.resolveActorRefWithLocalAddress(envelope.senderPath(), localAddress)
+                            : provider.resolveActorRef(envelope.senderPath()));
             DecodedMessage msg = new DecodedMessage(
                     recipient,
-                    recipient.path().address(),
+                    recipientAddress != null ? recipientAddress : recipient.path().address(),
                     envelope.message(),
                     sender,
                     Optional.ofNullable(envelope.seq()).map(SeqNo::new));

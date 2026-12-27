@@ -174,7 +174,7 @@ public sealed interface ActorPath extends Comparable<ActorPath>, Serializable pe
             for (int i = 0; i < parts.length; i++) {
                 String part = parts[i];
                 if (part.isEmpty()) {
-                    throw new MalformedURLException("cannot parse as ActorPath: " + s);
+                    continue;
                 }
                 current = current.child(part);
             }

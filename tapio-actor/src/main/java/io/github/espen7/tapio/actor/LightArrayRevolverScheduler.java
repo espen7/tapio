@@ -276,7 +276,7 @@ public class LightArrayRevolverScheduler extends Scheduler implements Closeable 
         try {
             task.run();
         } catch (SchedulerException ignored) {
-            /* 关闭时的任务可能尝试继续调度。 */
+            /** 关闭时的任务可能尝试继续调度。 */
         } catch (Throwable error) {
             if (error instanceof InterruptedException) throwUnchecked(error);
             ActorCell.rethrowIfFatal(error);

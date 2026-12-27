@@ -16,6 +16,7 @@ import io.github.espen7.tapio.actor.AbstractExtensionId;
 import io.github.espen7.tapio.actor.AbstractLoggingActor;
 import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSystem;
+import io.github.espen7.tapio.actor.Deploy;
 import io.github.espen7.tapio.actor.ExtendedActorSystem;
 import io.github.espen7.tapio.actor.Extension;
 import io.github.espen7.tapio.actor.PoisonPill;
@@ -31,6 +32,8 @@ import io.github.espen7.tapio.cluster.sharding.internal.LeastShardAllocationStra
 import io.github.espen7.tapio.cluster.sharding.internal.RememberEntitiesStore;
 import io.github.espen7.tapio.cluster.singleton.ClusterSingletonManager;
 import io.github.espen7.tapio.cluster.singleton.ClusterSingletonManagerSettings;
+import io.github.espen7.tapio.pattern.BackoffOpts;
+import io.github.espen7.tapio.pattern.BackoffSupervisor;
 import io.github.espen7.tapio.pattern.Patterns;
 
 import java.net.URLEncoder;
@@ -85,6 +88,14 @@ public final class ClusterSharding implements Extension {
             ShardRegion.MessageExtractor messageExtractor) {
     }
 
+    /** INTERNAL API：Guardian 启动协调器单例命令。 */
+    @InternalApi
+    record StartCoordinatorIfNeeded(
+            String typeName,
+            ClusterShardingSettings settings,
+            ShardAllocationStrategy allocationStrategy) {
+    }
+
     /** INTERNAL API：Guardian 启动结果。 */
     @InternalApi
     record Started(ActorRef shardRegion) {
@@ -110,42 +121,58 @@ public final class ClusterSharding implements Extension {
             return receiveBuilder()
                     .match(Start.class, this::onStart)
                     .match(StartProxy.class, this::onStartProxy)
+                    .match(StartCoordinatorIfNeeded.class, this::onStartCoordinatorIfNeeded)
                     .build();
+        }
+
+        private String coordinatorPath(String encName) {
+            return getSelf().path()
+                    .child(encName + "Coordinator")
+                    .child("singleton")
+                    .child("coordinator")
+                    .toStringWithoutAddress();
+        }
+
+        private RememberEntitiesStore.Provider rememberEntitiesStoreProvider(
+                String typeName,
+                ClusterShardingSettings settings) {
+            if (!settings.rememberEntities()) {
+                return null;
+            }
+            Optional<String> role = settings.role().equals(settings.coordinatorSingletonRole())
+                    ? settings.role()
+                    : Optional.empty();
+            ActorRef rep = replicator(role);
+            return new DDataRememberEntitiesProvider(typeName, settings, majorityMinCap, rep);
         }
 
         private void onStart(Start cmd) {
             try {
                 String encName = URLEncoder.encode(cmd.typeName(), StandardCharsets.UTF_8);
-                String coordinatorPath = getSelf().path()
-                        .child(encName + "Coordinator")
-                        .child("singleton")
-                        .toStringWithoutAddress();
+                String cPath = coordinatorPath(encName);
 
                 Optional<ActorRef> existing = getContext().findChild(encName);
                 ActorRef region;
                 if (existing.isPresent()) {
                     region = existing.get();
                 } else {
-                    ActorRef shardReplicator = replicator(cmd.settings().role());
-                    ActorRef coordinatorReplicator = replicator(cmd.settings().coordinatorSingletonRole());
-                    RememberEntitiesStore.Provider rememberProvider = cmd.settings().rememberEntities()
-                            ? new DDataRememberEntitiesProvider(
-                                    cmd.typeName(), cmd.settings(), majorityMinCap, shardReplicator)
-                            : null;
+                    RememberEntitiesStore.Provider rememberProvider =
+                            rememberEntitiesStoreProvider(cmd.typeName(), cmd.settings());
 
                     startCoordinatorIfNeeded(
                             cmd.typeName(), encName, cmd.allocationStrategy(),
-                            coordinatorReplicator, rememberProvider, cmd.settings());
+                            rememberProvider, cmd.settings());
 
                     region = getContext().actorOf(
                             ShardRegion.props(
                                     cmd.typeName(),
                                     cmd.entityPropsFactory(),
                                     cmd.settings(),
-                                    coordinatorPath,
+                                    cPath,
                                     cmd.messageExtractor(),
                                     cmd.handOffStopMessage(),
-                                    rememberProvider),
+                                    rememberProvider)
+                                    .withDispatcher(getContext().props().dispatcher()),
                             encName);
                 }
                 getSender().tell(new Started(region), getSelf());
@@ -158,18 +185,16 @@ public final class ClusterSharding implements Extension {
             try {
                 String encType = URLEncoder.encode(cmd.typeName(), StandardCharsets.UTF_8);
                 String proxyName = URLEncoder.encode(cmd.typeName() + "Proxy", StandardCharsets.UTF_8);
-                String coordinatorPath = getSelf().path()
-                        .child(encType + "Coordinator")
-                        .child("singleton")
-                        .toStringWithoutAddress();
+                String cPath = coordinatorPath(encType);
 
                 Optional<ActorRef> existing = getContext().findChild(proxyName);
                 ActorRef proxy = existing.orElseGet(() -> getContext().actorOf(
                         ShardRegion.proxyProps(
                                 cmd.typeName(),
                                 cmd.settings(),
-                                coordinatorPath,
-                                cmd.messageExtractor()),
+                                cPath,
+                                cmd.messageExtractor())
+                                .withDispatcher(getContext().props().dispatcher()),
                         proxyName));
                 getSender().tell(new Started(proxy), getSelf());
             } catch (Throwable e) {
@@ -177,17 +202,29 @@ public final class ClusterSharding implements Extension {
             }
         }
 
+        private void onStartCoordinatorIfNeeded(StartCoordinatorIfNeeded cmd) {
+            try {
+                String encName = URLEncoder.encode(cmd.typeName(), StandardCharsets.UTF_8);
+                RememberEntitiesStore.Provider rememberProvider =
+                        rememberEntitiesStoreProvider(cmd.typeName(), cmd.settings());
+                startCoordinatorIfNeeded(
+                        cmd.typeName(), encName, cmd.allocationStrategy(), rememberProvider, cmd.settings());
+            } catch (Throwable ignored) {
+            }
+        }
+
         private void startCoordinatorIfNeeded(
                 String typeName,
                 String encName,
                 ShardAllocationStrategy allocationStrategy,
-                ActorRef coordinatorReplicator,
                 RememberEntitiesStore.Provider rememberProvider,
                 ClusterShardingSettings settings) {
             String coordinatorManagerName = encName + "Coordinator";
-            if (getContext().findChild(coordinatorManagerName).isPresent()) {
+            if (!settings.shouldHostCoordinator(cluster)
+                    || getContext().findChild(coordinatorManagerName).isPresent()) {
                 return;
             }
+            ActorRef coordinatorReplicator = replicator(settings.coordinatorSingletonRole());
             ClusterSingletonManagerSettings singletonSettings = settings.coordinatorSingletonSettings()
                     .withSingletonName("singleton")
                     .withRole(settings.coordinatorSingletonRole());
@@ -198,11 +235,24 @@ public final class ClusterSharding implements Extension {
                     coordinatorReplicator,
                     majorityMinCap,
                     rememberProvider);
+            Duration backoff = settings.tuningParameters().coordinatorFailureBackoff();
+            Props singletonProps = BackoffSupervisor.props(
+                    BackoffOpts.onStop(
+                            coordinatorProps,
+                            "coordinator",
+                            backoff,
+                            backoff.multipliedBy(5),
+                            0.2)
+                            .withFinalStopMessage(msg -> msg == ShardCoordinator.Internal.Terminate.INSTANCE))
+                    .withDeploy(Deploy.local);
             getContext().actorOf(
                     ClusterSingletonManager.props(
-                            coordinatorProps,
-                            ShardCoordinator.Internal.Terminate.INSTANCE,
-                            singletonSettings),
+                            singletonProps,
+                            new ClusterSingletonManager.Internal.TerminationMessages(
+                                    ShardCoordinator.Internal.Terminate.INSTANCE,
+                                    PoisonPill.getInstance()),
+                            singletonSettings)
+                            .withDispatcher(getContext().props().dispatcher()),
                     coordinatorManagerName);
         }
 
@@ -232,7 +282,7 @@ public final class ClusterSharding implements Extension {
 
     private final ExtendedActorSystem system;
     private final Cluster cluster;
-    private final ActorRef guardian;
+    private volatile ActorRef guardian;
     private final Duration startTimeout = Duration.ofSeconds(10);
     private final Map<String, ActorRef> regions = new ConcurrentHashMap<>();
     private final Map<String, ActorRef> proxies = new ConcurrentHashMap<>();
@@ -240,10 +290,27 @@ public final class ClusterSharding implements Extension {
     private ClusterSharding(ExtendedActorSystem system) {
         this.system = system;
         this.cluster = Cluster.get(system);
-        String guardianName = system.settings().config().getString("tapio.cluster.sharding.guardian-name");
-        this.guardian = system.actorOf(
-                Props.create(ClusterShardingGuardian.class, ClusterShardingGuardian::new),
-                guardianName);
+    }
+
+    private ActorRef guardian() {
+        ActorRef g = guardian;
+        if (g == null) {
+            synchronized (this) {
+                g = guardian;
+                if (g == null) {
+                    String guardianName = system.settings().config()
+                            .getString("tapio.cluster.sharding.guardian-name");
+                    String dispatcher = system.settings().config()
+                            .getString("tapio.cluster.sharding.use-dispatcher");
+                    g = system.systemActorOf(
+                            Props.create(ClusterShardingGuardian.class, ClusterShardingGuardian::new)
+                                    .withDispatcher(dispatcher),
+                            guardianName);
+                    guardian = g;
+                }
+            }
+        }
+        return g;
     }
 
     /**
@@ -283,8 +350,12 @@ public final class ClusterSharding implements Extension {
         if (existing != null) {
             return existing;
         }
-        boolean matchesRole = settings.role().map(r -> cluster.selfMember().hasRole(r)).orElse(true);
-        if (!matchesRole) {
+        if (!settings.shouldHostShard(cluster)) {
+            if (settings.shouldHostCoordinator(cluster)) {
+                guardian().tell(
+                        new StartCoordinatorIfNeeded(typeName, settings, allocationStrategy),
+                        ActorRef.noSender);
+            }
             return startProxy(typeName, settings.role(), messageExtractor);
         }
         ActorRef region = askGuardian(new Start(
@@ -313,7 +384,7 @@ public final class ClusterSharding implements Extension {
 
     private ActorRef askGuardian(Object cmd) {
         try {
-            Object reply = Patterns.ask(guardian, cmd, startTimeout)
+            Object reply = Patterns.ask(guardian(), cmd, startTimeout)
                     .toCompletableFuture()
                     .get(startTimeout.toMillis(), TimeUnit.MILLISECONDS);
             if (reply instanceof Started s) {
@@ -345,7 +416,9 @@ public final class ClusterSharding implements Extension {
         if (proxy != null) {
             return proxy;
         }
-        throw new IllegalArgumentException("Shard type [" + typeName + "] must be started first");
+        throw new IllegalStateException(
+                "Shard type [" + typeName + "] must be started first. Started "
+                        + regions.keySet() + " proxies " + proxies.keySet());
     }
 
     /**
@@ -353,9 +426,12 @@ public final class ClusterSharding implements Extension {
      */
     public ShardAllocationStrategy defaultShardAllocationStrategy(ClusterShardingSettings settings) {
         var tuning = settings.tuningParameters();
-        return new LeastShardAllocationStrategy(
-                tuning.leastShardAllocationAbsoluteLimit(),
-                tuning.leastShardAllocationRelativeLimit(),
+        if (tuning.leastShardAllocationAbsoluteLimit() > 0) {
+            return new LeastShardAllocationStrategy(
+                    tuning.leastShardAllocationAbsoluteLimit(),
+                    tuning.leastShardAllocationRelativeLimit());
+        }
+        return new ShardCoordinator.LeastShardAllocationStrategy(
                 tuning.leastShardAllocationRebalanceThreshold(),
                 tuning.leastShardAllocationMaxSimultaneousRebalance());
     }

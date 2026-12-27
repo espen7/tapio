@@ -13,7 +13,14 @@
  */
 package io.github.espen7.tapio.dispatch;
 
+import io.github.espen7.tapio.actor.ActorCell;
+import io.github.espen7.tapio.actor.ActorRef;
+import io.github.espen7.tapio.actor.DeadLetter;
+import io.github.espen7.tapio.actor.InternalActorRef;
+
+import java.time.Duration;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 结合 {@link QueueBasedMessageQueue} 与 {@link BoundedMessageQueueSemantics} 的有界队列接口。
@@ -22,6 +29,23 @@ public interface BoundedQueueBasedMessageQueue extends QueueBasedMessageQueue, B
 
     @Override
     BlockingQueue<Envelope> queue();
+
+    @Override
+    default void enqueue(ActorRef receiver, Envelope handle) {
+        Duration timeout = pushTimeOut();
+        try {
+            if (!timeout.isNegative()) {
+                if (!queue().offer(handle, timeout.toNanos(), TimeUnit.NANOSECONDS)) {
+                    ((InternalActorRef) receiver).provider().deadLetters()
+                            .tell(new DeadLetter(handle.message(), handle.sender(), receiver), handle.sender());
+                }
+            } else {
+                queue().put(handle);
+            }
+        } catch (InterruptedException interrupted) {
+            ActorCell.throwUnchecked(interrupted);
+        }
+    }
 
     @Override
     default Envelope dequeue() {

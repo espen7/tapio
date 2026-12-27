@@ -155,7 +155,7 @@ final class UnstartedCell implements Cell {
     public void sendMessage(Envelope message) {
         boolean acquired;
         try {
-            acquired = lock.tryLock(systemImpl.settings().UnstartedPushTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            acquired = lock.tryLock(systemImpl.settings().UnstartedPushTimeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException interrupted) {
             ActorCell.<RuntimeException>throwUnchecked(interrupted);
             return;

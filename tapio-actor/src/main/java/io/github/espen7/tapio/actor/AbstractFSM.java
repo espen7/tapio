@@ -125,7 +125,7 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
      * 设置初始状态、初始数据与初始超时。
      */
     protected final void startWith(S stateName, D stateData, Duration timeout) {
-        this.currentState = new FSM.State<>(stateName, stateData, timeout, null, List.of(), true);
+        this.currentState = new FSM.State<>(stateName, stateData, timeout, null, List.of(), true, timeout != null);
     }
 
     /**
@@ -179,11 +179,17 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
 
     /** 返回当前状态名。 */
     public final S stateName() {
+        if (currentState == null) {
+            throw new IllegalStateException("currentState is null");
+        }
         return currentState.stateName();
     }
 
     /** 返回当前状态数据。 */
     public final D stateData() {
+        if (currentState == null) {
+            throw new IllegalStateException("currentState is null");
+        }
         return currentState.stateData();
     }
 
@@ -329,6 +335,7 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
                 .match(NamedTimerMsg.class, timerMsg -> {
                     NamedTimer active = timers.get(timerMsg.name());
                     if (timerMsg.owner() == this && active != null && active.generation == timerMsg.generation()) {
+                        cancelTimeout();
                         if (!timerMsg.mode().repeat) {
                             timers.remove(timerMsg.name());
                         }
@@ -344,21 +351,31 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
                     listeners.remove(term.actorRef());
                     watchedListeners.remove(term.actorRef());
                 })
-                .matchAny(this::processMsg)
+                .matchAny(msg -> {
+                    cancelTimeout();
+                    processMsg(msg);
+                })
                 .build();
     }
 
     private void addListener(ActorRef actorRef) {
         if (actorRef == null) return;
-        listeners.add(actorRef);
-        if (watchedListeners.add(actorRef)) {
-            getContext().watchWith(actorRef, new ListenerTerminated(actorRef));
+        if (listeners.add(actorRef)) {
+            if (!((ActorCell) getContext()).isWatching(actorRef)) {
+                getContext().watchWith(actorRef, new ListenerTerminated(actorRef));
+                watchedListeners.add(actorRef);
+            } else {
+                getContext().getSystem().eventStream().publish(
+                        new Warning(getSelf().path().toString(), getClass(),
+                                "Listener [" + actorRef
+                                        + "] is already watched by this FSM; it will not be automatically removed on termination. "
+                                        + "Use UnsubscribeTransitionCallBack explicitly."));
+            }
         }
     }
 
     private void removeListener(ActorRef actorRef) {
-        listeners.remove(actorRef);
-        if (watchedListeners.remove(actorRef)) {
+        if (listeners.remove(actorRef) && watchedListeners.remove(actorRef)) {
             getContext().unwatch(actorRef);
         }
     }
@@ -396,7 +413,6 @@ public abstract class AbstractFSM<S, D> extends AbstractActor {
         if (!stateFunctions.containsKey(next.stateName())) {
             terminate(stay().withStopReason(
                     new FSM.Failure("Next state " + next.stateName() + " does not exist")));
-            getContext().stop(getSelf());
             return;
         }
         for (int i = next.replies().size() - 1; i >= 0; i--) {

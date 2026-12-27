@@ -63,6 +63,7 @@ public class NettyTransport implements Transport {
     private final EventLoopGroup serverGroup;
     private final EventLoopGroup clientGroup;
     private final ChannelGroup allChannels;
+    private volatile Channel serverChannel;
     private volatile Address boundAddress;
     private volatile Address localAddress;
     private volatile CompletableFuture<AssociationEventListener> associationListenerPromise;
@@ -129,6 +130,7 @@ public class NettyTransport implements Transport {
                 .channel(NioServerSocketChannel.class)
                 .option(ChannelOption.SO_BACKLOG, settings.Backlog)
                 .option(ChannelOption.SO_REUSEADDR, settings.TcpReuseAddr)
+                .option(ChannelOption.AUTO_READ, false)
                 .childOption(ChannelOption.AUTO_READ, false)
                 .childOption(ChannelOption.TCP_NODELAY, settings.TcpNodelay)
                 .childOption(ChannelOption.SO_KEEPALIVE, settings.TcpKeepalive)
@@ -158,9 +160,17 @@ public class NettyTransport implements Transport {
                                 + settings.BindHostname + ":" + settings.BindPort, f.cause()));
                 return;
             }
-            Channel serverChannel = f.channel();
-            allChannels.add(serverChannel);
-            InetSocketAddress socketAddr = (InetSocketAddress) serverChannel.localAddress();
+            Channel serverCh = f.channel();
+            this.serverChannel = serverCh;
+            allChannels.add(serverCh);
+            listenerPromise.whenComplete((listener, err) -> {
+                if (err == null && listener != null) {
+                    serverCh.config().setAutoRead(true);
+                } else {
+                    serverCh.close();
+                }
+            });
+            InetSocketAddress socketAddr = (InetSocketAddress) serverCh.localAddress();
             int actualPort = settings.Port == 0 ? socketAddr.getPort() : settings.Port;
             Address addr = new Address(
                     schemeIdentifier() + "." + ActorPath.Scheme,
@@ -181,6 +191,11 @@ public class NettyTransport implements Transport {
 
     @Override
     public CompletionStage<AssociationHandle> associate(Address remoteAddress) {
+        Channel serverCh = this.serverChannel;
+        if (serverCh == null || !serverCh.isActive()) {
+            return CompletableFuture.failedFuture(new NettyTransportException(
+                    "Transport is not listening or has been shut down", null));
+        }
         if (remoteAddress.host() == null || remoteAddress.port() == null) {
             return CompletableFuture.failedFuture(new InvalidAssociationException(
                     "Address [" + remoteAddress + "] has no host or port", null));
@@ -227,12 +242,28 @@ public class NettyTransport implements Transport {
     @Override
     public CompletionStage<Boolean> shutdown() {
         CompletableFuture<Boolean> future = new CompletableFuture<>();
-        allChannels.close().addListener(cf -> {
-            serverGroup.shutdownGracefully();
-            clientGroup.shutdownGracefully();
-            future.complete(true);
-        });
+        Channel serverCh = this.serverChannel;
+        Runnable closeRest = () -> {
+            allChannels.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener(wf ->
+                    allChannels.disconnect().addListener(df ->
+                            allChannels.close().addListener(cf -> {
+                                boolean ok = wf.isSuccess() && df.isSuccess() && cf.isSuccess();
+                                serverGroup.shutdownGracefully();
+                                clientGroup.shutdownGracefully();
+                                future.complete(ok);
+                            })));
+        };
+        if (serverCh != null && serverCh.isOpen()) {
+            serverCh.close().addListener(ignored -> closeRest.run());
+        } else {
+            closeRest.run();
+        }
         return future;
+    }
+
+    static void gracefulClose(Channel channel) {
+        channel.writeAndFlush(Unpooled.EMPTY_BUFFER)
+                .addListener(ChannelFutureListener.CLOSE);
     }
 
     private void configurePipeline(ChannelPipeline pipeline) {
@@ -326,7 +357,7 @@ public class NettyTransport implements Transport {
         public void disassociate(String reason, LoggingAdapter logAdapter) {
             AssociationHandle.super.disassociate(reason, logAdapter);
             if (disassociated.compareAndSet(false, true)) {
-                channel.close();
+                gracefulClose(channel);
             }
         }
     }
@@ -341,6 +372,9 @@ public class NettyTransport implements Transport {
 
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg) {
+            if (msg.readableBytes() == 0) {
+                return;
+            }
             byte[] bytes = new byte[msg.readableBytes()];
             msg.readBytes(bytes);
             NettyAssociationHandle h = this.handle;

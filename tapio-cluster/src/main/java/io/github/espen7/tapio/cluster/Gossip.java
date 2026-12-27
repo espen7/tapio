@@ -139,14 +139,14 @@ public final class Gossip implements Serializable {
             MessageDigest md = MessageDigest.getInstance("SHA-1");
             List<UniqueAddress> sorted = new ArrayList<>(overview.seen());
             Collections.sort(sorted);
-            for (UniqueAddress ua : sorted) {
-                md.update(ua.address().toString().getBytes(StandardCharsets.UTF_8));
-                long uid = ua.longUid();
-                for (int shift = 56; shift >= 0; shift -= 8) {
-                    md.update((byte) (uid >>> shift));
+            StringBuilder joined = new StringBuilder();
+            for (int i = 0; i < sorted.size(); i++) {
+                if (i > 0) {
+                    joined.append(',');
                 }
+                joined.append(sorted.get(i).address());
             }
-            byte[] dig = md.digest();
+            byte[] dig = md.digest(joined.toString().getBytes(StandardCharsets.UTF_8));
             seenDigestCache = dig;
             return dig;
         } catch (NoSuchAlgorithmException e) {
@@ -298,7 +298,7 @@ public final class Gossip implements Serializable {
     public Gossip pruneTombstones(long removedBeforeMillis) {
         Map<UniqueAddress, Long> kept = null;
         for (Map.Entry<UniqueAddress, Long> e : tombstones.entrySet()) {
-            if (e.getValue() < removedBeforeMillis) {
+            if (e.getValue() <= removedBeforeMillis) {
                 if (kept == null) {
                     kept = new HashMap<>(tombstones);
                 }
@@ -313,6 +313,9 @@ public final class Gossip implements Serializable {
 
     /** 判断从观察者节点视角看目标节点是否可达。 */
     public boolean isReachable(UniqueAddress observer, UniqueAddress subject) {
+        if (!hasMember(subject)) {
+            return false;
+        }
         return overview.reachability().isReachable(observer, subject);
     }
 
@@ -334,43 +337,34 @@ public final class Gossip implements Serializable {
      * @return 合并后的 Gossip
      */
     public Gossip merge(Gossip that) {
-        VectorClock.Ordering cmp = this.version.compareTo(that.version);
-        if (cmp == VectorClock.Ordering.After) {
-            return this;
-        }
-        if (cmp == VectorClock.Ordering.Before) {
-            return that;
-        }
-        if (cmp == VectorClock.Ordering.Same) {
-            Set<UniqueAddress> mergedSeen = new HashSet<>(this.overview.seen());
-            mergedSeen.addAll(that.overview.seen());
-            Set<UniqueAddress> memberUas = membersMap().keySet();
-            mergedSeen.retainAll(memberUas);
-            Reachability mergedReach = this.overview.reachability().merge(memberUas, that.overview.reachability());
-            return new Gossip(this.members, new GossipOverview(mergedSeen, mergedReach), this.version, this.tombstones);
-        }
-
         Map<UniqueAddress, Long> mergedTombstones = new HashMap<>(this.tombstones);
         for (Map.Entry<UniqueAddress, Long> e : that.tombstones.entrySet()) {
             mergedTombstones.merge(e.getKey(), e.getValue(), Math::max);
         }
 
-        Map<UniqueAddress, Member> mergedMembersMap = new HashMap<>();
-        for (Member m : this.members) {
-            if (!mergedTombstones.containsKey(m.uniqueAddress())) {
-                mergedMembersMap.put(m.uniqueAddress(), m);
-            }
+        VectorClock mergedVersion = this.version.merge(that.version);
+        for (UniqueAddress tomb : mergedTombstones.keySet()) {
+            mergedVersion = mergedVersion.prune(vclockName(tomb));
         }
-        for (Member m : that.members) {
-            UniqueAddress ua = m.uniqueAddress();
+
+        Map<UniqueAddress, Member> thisMembers = this.membersMap();
+        Map<UniqueAddress, Member> thatMembers = that.membersMap();
+        Map<UniqueAddress, Member> mergedMembersMap = new HashMap<>();
+        Set<UniqueAddress> allUas = new HashSet<>(thisMembers.keySet());
+        allUas.addAll(thatMembers.keySet());
+        for (UniqueAddress ua : allUas) {
             if (mergedTombstones.containsKey(ua)) {
                 continue;
             }
-            Member existing = mergedMembersMap.get(ua);
-            if (existing == null) {
-                mergedMembersMap.put(ua, m);
+            Member m1 = thisMembers.get(ua);
+            Member m2 = thatMembers.get(ua);
+            if (m1 != null && m2 != null) {
+                mergedMembersMap.put(ua, mergeMemberStatus(m1, m2));
             } else {
-                mergedMembersMap.put(ua, mergeMemberStatus(existing, m));
+                Member only = m1 != null ? m1 : m2;
+                if (only.status() != MemberStatus.Down && only.status() != MemberStatus.Exiting) {
+                    mergedMembersMap.put(ua, only);
+                }
             }
         }
 
@@ -379,10 +373,6 @@ public final class Gossip implements Serializable {
         Set<UniqueAddress> allowedUas = mergedMembersMap.keySet();
 
         Reachability mergedReach = this.overview.reachability().merge(allowedUas, that.overview.reachability());
-        VectorClock mergedVersion = this.version.merge(that.version);
-        for (UniqueAddress tomb : mergedTombstones.keySet()) {
-            mergedVersion = mergedVersion.prune(vclockName(tomb));
-        }
         return new Gossip(
                 mergedMembers,
                 new GossipOverview(Set.of(), mergedReach),

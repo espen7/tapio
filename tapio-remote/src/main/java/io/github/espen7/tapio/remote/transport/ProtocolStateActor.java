@@ -272,6 +272,15 @@ public final class ProtocolStateActor
                     }
                     return stay();
                 })
+                .matchEvent(AssociationHandle.InboundPayload.class, (ip, data) -> {
+                    if (data instanceof OutboundUnderlyingAssociated) {
+                        TapioPduCodec.TapioPdu pdu = decodePdu(ip.payload());
+                        if (pdu instanceof TapioPduCodec.Disassociate dis) {
+                            return stop(new FSM.Failure(dis.reason()));
+                        }
+                    }
+                    return stay();
+                })
                 .matchEvent(ActorTransportAdapter.DisassociateUnderlying.class, (dis, data) -> stop())
                 .matchEvent(HandshakeTimer.class, (t, data) -> {
                     if (data instanceof OutboundUnassociated u) {
@@ -293,6 +302,16 @@ public final class ProtocolStateActor
         when(AssociationState.WaitHandshake, stateFunction()
                 .matchEvent(AssociationHandle.Disassociated.class,
                         (dis, data) -> stop(new FSM.Failure(dis.info())))
+                .matchEvent(ActorTransportAdapter.DisassociateUnderlying.class, (dis, data) -> {
+                    if (data instanceof OutboundUnderlyingAssociated out) {
+                        sendDisassociate(out.wrappedHandle(), dis.info());
+                    } else if (data instanceof InboundUnassociated in) {
+                        sendDisassociate(in.wrappedHandle(), dis.info());
+                    } else if (data instanceof InboundAssociateRetry retry) {
+                        sendDisassociate(retry.wrappedHandle(), dis.info());
+                    }
+                    return stop();
+                })
                 .matchEvent(AssociationHandle.InboundPayload.class,
                         (ip, data) -> handleWaitHandshakePayload(ip, data))
                 .matchEvent(RetryInboundAssociate.class, (r, data) -> {
@@ -431,6 +450,12 @@ public final class ProtocolStateActor
                 }
             };
         }
+        if (data instanceof InboundAssociateRetry) {
+            if (pdu instanceof TapioPduCodec.Disassociate dis) {
+                return stop(new FSM.Failure(dis.reason()));
+            }
+            return stay();
+        }
         return stay();
     }
 
@@ -479,6 +504,17 @@ public final class ProtocolStateActor
                         in.wrappedHandle(), settings.HandshakeTimeout.toMillis());
             }
             sendDisassociate(in.wrappedHandle(), AssociationHandle.Unknown.INSTANCE);
+            return stop(new FSM.Failure(new TimeoutReason(
+                    "No response from remote for inbound association. Handshake timed out after ["
+                            + settings.HandshakeTimeout.toMillis() + " ms].")));
+        }
+        if (data instanceof InboundAssociateRetry retry) {
+            if (log.isDebugEnabled()) {
+                log.debug(
+                        "Sending disassociate to [{}] because handshake timed out for inbound association after [{}] ms.",
+                        retry.wrappedHandle(), settings.HandshakeTimeout.toMillis());
+            }
+            sendDisassociate(retry.wrappedHandle(), AssociationHandle.Unknown.INSTANCE);
             return stop(new FSM.Failure(new TimeoutReason(
                     "No response from remote for inbound association. Handshake timed out after ["
                             + settings.HandshakeTimeout.toMillis() + " ms].")));

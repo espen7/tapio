@@ -44,6 +44,11 @@ public final class LWWRegister<A> implements ReplicatedData, ReplicatedDataSeria
         return (currentTimestamp, value) -> Math.max(System.currentTimeMillis(), currentTimestamp + 1);
     }
 
+    /** 反向时钟：取 {@code min(-System.currentTimeMillis(), currentTimestamp - 1)}。 */
+    public static <A> Clock<A> reverseClock() {
+        return (currentTimestamp, value) -> Math.min(-System.currentTimeMillis(), currentTimestamp - 1);
+    }
+
     private final UniqueAddress node;
     private final A value;
     private final long timestamp;
@@ -63,7 +68,12 @@ public final class LWWRegister<A> implements ReplicatedData, ReplicatedDataSeria
 
     /** 创建初始 LWWRegister。 */
     public static <A> LWWRegister<A> create(SelfUniqueAddress node, A value) {
-        return new LWWRegister<>(node.uniqueAddress(), value, LWWRegister.<A>defaultClock().apply(0L, value));
+        return create(node, value, defaultClock());
+    }
+
+    /** 使用指定时钟创建初始 LWWRegister。 */
+    public static <A> LWWRegister<A> create(SelfUniqueAddress node, A value, Clock<A> clock) {
+        return new LWWRegister<>(node.uniqueAddress(), value, clock.apply(0L, value));
     }
 
     public UniqueAddress updatedBy() {

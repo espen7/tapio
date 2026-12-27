@@ -28,7 +28,18 @@ public final class StaticQuorum extends DowningStrategy {
 
     public StaticQuorum(int size, Optional<String> role) {
         super(role);
+        if (size < 1) {
+            throw new IllegalArgumentException("quorum-size must be >= 1, got " + size);
+        }
         this.size = size;
+    }
+
+    public int quorumSize() {
+        return size;
+    }
+
+    public boolean isTooManyMembers(int eligibleSize) {
+        return eligibleSize > size * 2 - 1;
     }
 
     @Override
@@ -36,7 +47,7 @@ public final class StaticQuorum extends DowningStrategy {
             List<Member> eligible,
             List<Member> reachableEligible,
             List<Member> unreachableEligible) {
-        if (eligible.size() > size * 2 - 1) {
+        if (isTooManyMembers(eligible.size())) {
             return Decision.DOWN_ALL;
         }
         return reachableEligible.size() >= size

@@ -70,6 +70,8 @@ public class LocalActorRefProvider extends ActorRefProvider {
     private final AtomicLong tempNumber = new AtomicLong();
     private final ActorPath tempNode;
     private VirtualPathContainer tempContainer;
+    private final java.util.concurrent.atomic.AtomicReference<java.util.Map<String, InternalActorRef>> extraNames =
+            new java.util.concurrent.atomic.AtomicReference<>(java.util.Map.of());
     private Serialization.Information serializationInformationCache;
 
     /**
@@ -154,12 +156,15 @@ public class LocalActorRefProvider extends ActorRefProvider {
             InternalActorRef getSingleChild(String name) {
                 return switch (name) {
                     case "temp" -> tempContainer;
-                    case "deadLetters" -> deadLetters;
-                    default -> super.getSingleChild(name);
+                    case "deadLetters" -> (InternalActorRef) system.provider().deadLetters();
+                    default -> {
+                        InternalActorRef extra = extraNames.get().get(name);
+                        yield extra != null ? extra : super.getSingleChild(name);
+                    }
                 };
             }
         };
-        this.tempContainer = new VirtualPathContainer(this, tempNode, rootGuardian, log);
+        this.tempContainer = new VirtualPathContainer(system.provider(), tempNode, rootGuardian, log);
         rootGuardian.start();
         ActorCell cell = rootGuardian.underlying();
         MailboxType defaultMailbox = system.mailboxes().lookup(Mailboxes.DefaultMailboxId);
@@ -246,7 +251,10 @@ public class LocalActorRefProvider extends ActorRefProvider {
                         .initialize(true);
             }
             return new LocalActorRef(system, props2, dispatcher, mailboxType, supervisor, path);
-        } catch (RuntimeException error) {
+        } catch (Throwable error) {
+            if (!io.github.espen7.tapio.util.NonFatal.apply(error)) {
+                ActorCell.<RuntimeException>throwUnchecked(error);
+            }
             throw new ConfigurationException(
                     "configuration problem while creating [" + path + "] with dispatcher ["
                             + props2.dispatcher() + "] and mailbox [" + props2.mailbox() + "]", error);
@@ -334,7 +342,8 @@ public class LocalActorRefProvider extends ActorRefProvider {
         } catch (URISyntaxException invalidPath) {
             uri = null;
         }
-        if (uri != null && getDefaultAddress().equals(ActorPath.address(uri))) {
+        Address addr = uri != null ? ActorPath.address(uri) : null;
+        if (addr != null && rootPath.equals(new RootActorPath(addr))) {
             String rawPath = uri.getRawPath();
             String fragment = uri.getRawFragment();
             if (fragment != null) rawPath += "#" + fragment;
@@ -348,7 +357,7 @@ public class LocalActorRefProvider extends ActorRefProvider {
 
     @Override
     public ActorRef resolveActorRef(ActorPath path) {
-        if (getDefaultAddress().equals(path.address())) return resolveActorRef(rootGuardian, path.elements());
+        if (rootPath.equals(path.root())) return resolveActorRef(rootGuardian, path.elements());
         logDeser.debug("Resolve (deserialization) of foreign path [{}] doesn't match root path [{}], using deadLetters.",
                 path, rootPath);
         return deadLetters;
@@ -373,7 +382,7 @@ public class LocalActorRefProvider extends ActorRefProvider {
                     : new ChildActorPath(path, element.substring(0, separator),
                             Integer.parseInt(element.substring(separator + 1)));
         }
-        return new EmptyLocalActorRef(this, path, system.eventStream());
+        return new EmptyLocalActorRef(system.provider(), path, system.eventStream());
     }
 
     @Override
@@ -435,6 +444,22 @@ public class LocalActorRefProvider extends ActorRefProvider {
     public void unregisterTempActor(ActorPath path) {
         assert path.parent() == tempNode : "cannot unregisterTempActor() with anything not obtained from tempPath()";
         tempContainer.removeChild(path.name());
+    }
+
+    /**
+     * INTERNAL API：在 rootGuardian 下注册额外的命名引用（如 {@code remote} 守护容器）。
+     *
+     * @param extras 要注册的名称到引用映射
+     */
+    @io.github.espen7.tapio.annotation.InternalApi
+    public void registerExtraNames(java.util.Map<String, InternalActorRef> extras) {
+        if (extras == null || extras.isEmpty()) return;
+        for (; ; ) {
+            java.util.Map<String, InternalActorRef> current = extraNames.get();
+            java.util.Map<String, InternalActorRef> next = new java.util.HashMap<>(current);
+            next.putAll(extras);
+            if (extraNames.compareAndSet(current, java.util.Map.copyOf(next))) return;
+        }
     }
 
     private static class Guardian extends Actor implements RequiresMessageQueue<UnboundedMessageQueueSemantics> {

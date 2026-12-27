@@ -111,11 +111,16 @@ public abstract class DowningStrategy {
      * 基于当前成员集合与不可达成员集合计算需要执行 Down 的目标节点列表。
      */
     public final List<Member> decideAndSelect(Set<Member> members, Set<Member> unreachable) {
+        List<Member> downable = new ArrayList<>();
         List<Member> eligible = new ArrayList<>();
         List<Member> reachableEligible = new ArrayList<>();
         List<Member> unreachableEligible = new ArrayList<>();
         for (Member m : members) {
             if (m.status() == MemberStatus.Down || m.status() == MemberStatus.Exiting) {
+                continue;
+            }
+            downable.add(m);
+            if (m.status() == MemberStatus.Joining || m.status() == MemberStatus.WeaklyUp) {
                 continue;
             }
             if (role.isEmpty() || m.hasRole(role.get())) {
@@ -127,29 +132,45 @@ public abstract class DowningStrategy {
                 }
             }
         }
-        Decision decision = decide(eligible, reachableEligible, unreachableEligible);
         Set<UniqueAddress> indirect = indirectlyConnected();
-        if (!indirect.isEmpty()) {
-            if (decision == Decision.DOWN_UNREACHABLE) {
+        Decision decision;
+        if (!(this instanceof LeaseMajority) && !indirect.isEmpty()) {
+            decision = Decision.DOWN_INDIRECTLY_CONNECTED;
+        } else {
+            decision = decide(eligible, reachableEligible, unreachableEligible);
+            if (decision == Decision.DOWN_UNREACHABLE && (this instanceof KeepMajority || this instanceof KeepOldest)) {
+                Decision edgeDecision = decideMembershipChangeEdgeCase(members, unreachable);
+                if (edgeDecision != Decision.DOWN_UNREACHABLE) {
+                    decision = Decision.DOWN_ALL;
+                }
+            }
+            if (!indirect.isEmpty() && decision == Decision.DOWN_UNREACHABLE) {
                 decision = Decision.DOWN_INDIRECTLY_CONNECTED;
-            } else if (decision == Decision.DOWN_REACHABLE) {
+            } else if (!indirect.isEmpty() && decision == Decision.DOWN_REACHABLE) {
                 decision = Decision.REVERSE_DOWN_INDIRECTLY_CONNECTED;
             }
         }
         return switch (decision) {
-            case DOWN_UNREACHABLE -> List.copyOf(unreachable);
-            case DOWN_REACHABLE -> members.stream().filter(m -> !unreachable.contains(m)).toList();
-            case DOWN_ALL -> new ArrayList<>(members);
+            case DOWN_UNREACHABLE -> downable.stream().filter(unreachable::contains).toList();
+            case DOWN_REACHABLE -> downable.stream().filter(m -> !unreachable.contains(m)).toList();
+            case DOWN_ALL -> List.copyOf(downable);
             case DOWN_INDIRECTLY_CONNECTED -> {
                 Set<UniqueAddress> additional = additionalNodesToDownWhenIndirectlyConnected(members, unreachable, indirect);
-                yield members.stream()
+                yield downable.stream()
                         .filter(m -> indirect.contains(m.uniqueAddress()) || additional.contains(m.uniqueAddress()))
                         .toList();
             }
-            case REVERSE_DOWN_INDIRECTLY_CONNECTED -> members.stream()
+            case REVERSE_DOWN_INDIRECTLY_CONNECTED -> downable.stream()
                     .filter(m -> indirect.contains(m.uniqueAddress()) || !unreachable.contains(m))
                     .toList();
         };
+    }
+
+    /**
+     * 评估并发成员变更（Joining/WeaklyUp 可能在对端已 Up、Leaving 可能在对端已 Exiting）下的边界裁决。
+     */
+    protected Decision decideMembershipChangeEdgeCase(Set<Member> members, Set<Member> unreachable) {
+        return Decision.DOWN_UNREACHABLE;
     }
 
     private Set<UniqueAddress> additionalNodesToDownWhenIndirectlyConnected(

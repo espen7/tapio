@@ -44,8 +44,8 @@ public final class UnboundedControlAwareMailbox implements MailboxType,
     }
 
     /** 维护独立控制队列与普通队列的无界控制感知消息队列。 */
-    public static final class MessageQueue implements UnboundedMessageQueueSemantics,
-            io.github.espen7.tapio.dispatch.MessageQueue {
+    public static final class MessageQueue implements UnboundedControlAwareMessageQueueSemantics,
+            java.io.Serializable {
         private final Queue<Envelope> controlQueue = new ConcurrentLinkedQueue<>();
         private final Queue<Envelope> queue = new ConcurrentLinkedQueue<>();
 
@@ -54,28 +54,13 @@ public final class UnboundedControlAwareMailbox implements MailboxType,
         }
 
         @Override
-        public void enqueue(ActorRef receiver, Envelope handle) {
-            if (handle.message() instanceof ControlMessage) {
-                controlQueue.add(handle);
-            } else {
-                queue.add(handle);
-            }
+        public Queue<Envelope> controlQueue() {
+            return controlQueue;
         }
 
         @Override
-        public Envelope dequeue() {
-            Envelope control = controlQueue.poll();
-            return control != null ? control : queue.poll();
-        }
-
-        @Override
-        public int numberOfMessages() {
-            return controlQueue.size() + queue.size();
-        }
-
-        @Override
-        public boolean hasMessages() {
-            return !(controlQueue.isEmpty() && queue.isEmpty());
+        public Queue<Envelope> queue() {
+            return queue;
         }
 
         @Override

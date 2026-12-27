@@ -97,7 +97,7 @@ public class ReplicatedDataSerializer extends SerializerWithStringManifest imple
     public byte[] toBinary(Object o) {
         try {
             return switch (o) {
-                case ORSet<?> set -> encodeOrSet(set);
+                case ORSet<?> set -> SerializationSupport.compress(encodeOrSet(set));
                 case LWWRegister<?> reg -> encodeLwwRegister(reg);
                 case VersionVector vv -> SerializationSupport.encodeVersionVector(vv);
                 case ORSet.AddDeltaOp<?> op -> encodeOrSet(op.underlying());
@@ -120,7 +120,7 @@ public class ReplicatedDataSerializer extends SerializerWithStringManifest imple
     public Object fromBinary(byte[] bytes, String manifest) throws NotSerializableException {
         try {
             return switch (manifest) {
-                case OR_SET_MANIFEST -> decodeOrSet(bytes);
+                case OR_SET_MANIFEST -> decodeOrSet(SerializationSupport.decompress(bytes));
                 case LWW_REGISTER_MANIFEST -> decodeLwwRegister(bytes);
                 case VERSION_VECTOR_MANIFEST -> SerializationSupport.readVersionVector(bytes);
                 case OR_SET_ADD_DELTA_MANIFEST -> new ORSet.AddDeltaOp<>(decodeOrSet(bytes));

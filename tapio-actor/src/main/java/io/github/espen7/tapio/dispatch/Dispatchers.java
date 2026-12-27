@@ -35,6 +35,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public class Dispatchers {
     /** 默认 Dispatcher 的 ID，也是其完整配置路径。 */
     public static final String DefaultDispatcherId = ConfigKeys.ACTOR_DEFAULT_DISPATCHER;
+    /** 默认阻塞 IO Dispatcher 的 ID，也是其完整配置路径。 */
+    public static final String DefaultBlockingDispatcherId = ConfigKeys.ACTOR_DEFAULT_BLOCKING_IO_DISPATCHER;
     /** INTERNAL API：Tapio 内部 Dispatcher 的配置路径。 */
     @InternalApi
     public static final String InternalDispatcherId = ConfigKeys.ACTOR_INTERNAL_DISPATCHER;

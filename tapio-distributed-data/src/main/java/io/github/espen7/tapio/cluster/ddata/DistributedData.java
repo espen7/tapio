@@ -66,10 +66,14 @@ public final class DistributedData implements Extension {
         this.cluster = Cluster.get(system);
         this.selfUniqueAddress = new SelfUniqueAddress(cluster.selfUniqueAddress());
         Set<String> requiredRoles = settings.roles();
-        if (cluster.isTerminated() || !cluster.selfRoles().containsAll(requiredRoles)) {
+        if (cluster.isTerminated()) {
             LoggingAdapter log = Logging.getLogger(system, this, getClass());
-            log.warning("Replicator points to dead letters. Node roles [{}], required [{}].",
-                    cluster.selfRoles(), requiredRoles);
+            log.warning("Replicator points to dead letters, because the Cluster is terminated.");
+            this.replicator = system.deadLetters();
+        } else if (!cluster.selfRoles().containsAll(requiredRoles)) {
+            LoggingAdapter log = Logging.getLogger(system, this, getClass());
+            log.warning("Replicator points to dead letters: Make sure the cluster node is started and has the "
+                    + "required roles [{}]. Current roles: [{}].", requiredRoles, cluster.selfRoles());
             this.replicator = system.deadLetters();
         } else {
             this.replicator = system.systemActorOf(

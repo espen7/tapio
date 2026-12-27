@@ -19,7 +19,9 @@ import io.github.espen7.tapio.actor.ActorIdentity;
 import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSystem;
 import io.github.espen7.tapio.actor.Address;
+import io.github.espen7.tapio.actor.ExtendedActorSystem;
 import io.github.espen7.tapio.actor.Identify;
+import io.github.espen7.tapio.actor.Nobody;
 import io.github.espen7.tapio.actor.Props;
 import io.github.espen7.tapio.actor.Terminated;
 import io.github.espen7.tapio.pattern.Patterns;
@@ -182,7 +184,7 @@ class RemotingArchitectureTest {
     void endpointRegistryEnforcesPoliciesRefuseUidAndPrune() {
         EndpointManager.EndpointRegistry registry = new EndpointManager.EndpointRegistry();
         Address peer = new Address("tapio", "sys", "127.0.0.1", 2552);
-        ActorRef fakeEndpoint = ActorRef.noSender;
+        ActorRef fakeEndpoint = Nobody.INSTANCE;
 
         registry.registerWritableEndpoint(peer, Optional.empty(), fakeEndpoint);
         assertTrue(registry.hasWritableEndpointFor(peer));
@@ -210,8 +212,8 @@ class RemotingArchitectureTest {
         ActorSystem nodeA = ActorSystem.create("remoteArchA", remoteConfig());
         ActorSystem nodeB = ActorSystem.create("remoteArchB", remoteConfig());
         try {
-            Address addrA = BoundAddressesExtension.INSTANCE.get(nodeA).boundAddresses().iterator().next();
-            Address addrB = BoundAddressesExtension.INSTANCE.get(nodeB).boundAddresses().iterator().next();
+            Address addrA = ((ExtendedActorSystem) nodeA).provider().getDefaultAddress();
+            Address addrB = ((ExtendedActorSystem) nodeB).provider().getDefaultAddress();
             long uidB = AddressUidExtension.INSTANCE.get(nodeB).longAddressUid();
 
             List<RemotingLifecycleEvent> eventsA = new CopyOnWriteArrayList<>();

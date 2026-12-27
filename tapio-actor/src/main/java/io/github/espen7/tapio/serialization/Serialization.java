@@ -643,8 +643,8 @@ public class Serialization implements Extension {
         throw new ConfigurationException(
                 "None of the supported constructors were found for serializer [" + fqn + "]. "
                         + "Supported constructor shapes (tried in order): "
-                        + "(ExtendedActorSystem), (ActorSystem), (ClassicActorSystemProvider), (), "
-                        + "(ExtendedActorSystem, String), (ActorSystem, String), (ClassicActorSystemProvider, String).");
+                        + "(ExtendedActorSystem), (ActorSystem), (), "
+                        + "(ExtendedActorSystem, String), (ActorSystem, String).");
     }
 
     /**

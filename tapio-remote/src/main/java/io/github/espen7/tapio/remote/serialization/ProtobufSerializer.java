@@ -67,13 +67,18 @@ public class ProtobufSerializer implements BaseSerializer {
         if (manifest == null) {
             throw new IllegalArgumentException("Need a protobuf message class to be able to serialize bytes using protobuf");
         }
+        checkAllowedClass(manifest);
         try {
             Method parseFrom = parseFromCache.computeIfAbsent(manifest, clazz -> {
                 try {
                     return clazz.getDeclaredMethod("parseFrom", byte[].class);
                 } catch (NoSuchMethodException e) {
-                    throw new IllegalArgumentException(
-                            "Protobuf message [" + clazz.getName() + "] has no parseFrom(byte[]) method", e);
+                    try {
+                        return clazz.getMethod("parseFrom", byte[].class);
+                    } catch (NoSuchMethodException e2) {
+                        throw new IllegalArgumentException(
+                                "Protobuf message [" + clazz.getName() + "] has no parseFrom(byte[]) method", e2);
+                    }
                 }
             });
             return parseFrom.invoke(null, (Object) bytes);
@@ -82,6 +87,40 @@ public class ProtobufSerializer implements BaseSerializer {
                     "Cannot deserialize protobuf message [" + manifest.getName() + "]: " + e.getMessage());
             nse.initCause(e);
             throw nse;
+        }
+    }
+
+    private void checkAllowedClass(Class<?> manifest) throws NotSerializableException {
+        if (!MessageLite.class.isAssignableFrom(manifest)) {
+            throw new NotSerializableException(
+                    "Protobuf serializer rejected non-MessageLite class [" + manifest.getName() + "]");
+        }
+        com.typesafe.config.Config cfg = system.settings().config();
+        if (cfg.hasPath("tapio.remote.serialization.protobuf.allowed-classes")) {
+            java.util.List<String> allowed =
+                    cfg.getStringList("tapio.remote.serialization.protobuf.allowed-classes");
+            if (!allowed.isEmpty()) {
+                boolean ok = false;
+                for (String name : allowed) {
+                    if (name.equals(manifest.getName())) {
+                        ok = true;
+                        break;
+                    }
+                    try {
+                        Class<?> allowedClass = system.dynamicAccess().getClassFor(name, Object.class);
+                        if (allowedClass.isAssignableFrom(manifest)) {
+                            ok = true;
+                            break;
+                        }
+                    } catch (ClassNotFoundException ignored) {
+                    }
+                }
+                if (!ok) {
+                    throw new NotSerializableException(
+                            "Protobuf deserialization rejected class [" + manifest.getName()
+                                    + "] not in allowed-classes");
+                }
+            }
         }
     }
 }

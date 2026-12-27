@@ -26,7 +26,8 @@ interface BlockContext {
 
     static BlockContext current() {
         BlockContext current = Holder.CURRENT.get();
-        return current == null ? DEFAULT : current;
+        if (current != null) return current;
+        return Thread.currentThread() instanceof BlockContext ctx ? ctx : DEFAULT;
     }
 
     static <T> T withBlockContext(BlockContext context, Supplier<T> thunk) {

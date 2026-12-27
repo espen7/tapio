@@ -1127,7 +1127,6 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
                 log().info("Leader is removing {} node [{}] in DC [{}]", m.status(), m.address(), m.dataCenter());
             }
 
-            scheduleQuarantineForRemovedNodes(removed);
             updatedGossip = newGossip;
         }
 
@@ -1149,29 +1148,6 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
                     .filter(m -> m.status() == MemberStatus.Exiting)
                     .collect(Collectors.toSet());
             gossipExitingMembersToOldest(newlyExiting);
-        }
-    }
-
-    private void scheduleQuarantineForRemovedNodes(Set<UniqueAddress> removed) {
-        if (removed.isEmpty()) {
-            return;
-        }
-        if (getContext().system() instanceof ExtendedActorSystem ext
-                && ext.provider() instanceof RemoteActorRefProvider rarp) {
-            Duration delay = settings.QuarantineRemovedNodeAfter;
-            for (UniqueAddress rem : removed) {
-                if (rem.equals(selfUniqueAddress)) {
-                    continue;
-                }
-                if (delay == null || delay.isZero() || delay.isNegative()) {
-                    rarp.quarantine(rem.address(), Optional.of(rem.longUid()), "Removed from cluster");
-                } else {
-                    getContext().system().scheduler().scheduleOnce(
-                            delay,
-                            () -> rarp.quarantine(rem.address(), Optional.of(rem.longUid()), "Removed from cluster"),
-                            getContext().dispatcher());
-                }
-            }
         }
     }
 

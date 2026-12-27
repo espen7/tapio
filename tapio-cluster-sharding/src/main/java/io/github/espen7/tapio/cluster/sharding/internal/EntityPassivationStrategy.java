@@ -122,8 +122,7 @@ public abstract class EntityPassivationStrategy {
             if (idleAfter == null || idleAfter.isZero() || idleAfter.isNegative()) {
                 return Duration.ZERO;
             }
-            Duration half = idleAfter.dividedBy(2);
-            return half.toMillis() < 50 ? Duration.ofMillis(50) : half;
+            return idleAfter.dividedBy(2);
         }
 
         @Override

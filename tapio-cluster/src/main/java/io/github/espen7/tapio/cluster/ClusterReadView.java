@@ -38,15 +38,20 @@ public final class ClusterReadView {
      * @param appVersion 应用版本
      */
     public ClusterReadView(UniqueAddress selfUniqueAddress, Set<String> roles, String appVersion) {
-        this.selfMember = Member.create(selfUniqueAddress, roles, appVersion);
+        this.selfMember = Member.create(selfUniqueAddress, roles, appVersion).copy(MemberStatus.Removed);
     }
 
     /** 更新最新 Gossip 与派生 {@link ClusterEvent.CurrentClusterState}。 */
     public void refresh(Gossip gossip, UniqueAddress selfUniqueAddress, String selfDataCenter) {
         this.latestGossip = gossip;
+        if (gossip.members().isEmpty()) {
+            this.selfMember = this.selfMember.copy(MemberStatus.Removed);
+            this.state = ClusterEvent.CurrentClusterState.EMPTY;
+            return;
+        }
         if (gossip.hasMember(selfUniqueAddress)) {
             this.selfMember = gossip.member(selfUniqueAddress);
-        } else if (this.selfMember.status() != MemberStatus.Removed && !gossip.members().isEmpty()) {
+        } else if (this.selfMember.status() != MemberStatus.Removed) {
             this.selfMember = this.selfMember.copy(MemberStatus.Removed);
         }
         Set<UniqueAddress> unreachUas = gossip.overview().reachability().allUnreachableOrTerminated();
@@ -67,6 +72,13 @@ public final class ClusterReadView {
         }
         this.state = new ClusterEvent.CurrentClusterState(
                 gossip.members(), unreachMembers, seenBy, leader, roleLeaders);
+    }
+
+    /** 关闭时重置视图状态。 */
+    void close() {
+        this.latestGossip = Gossip.EMPTY;
+        this.state = ClusterEvent.CurrentClusterState.EMPTY;
+        this.selfMember = this.selfMember.copy(MemberStatus.Removed);
     }
 
     /** 返回当前集群状态快照。 */

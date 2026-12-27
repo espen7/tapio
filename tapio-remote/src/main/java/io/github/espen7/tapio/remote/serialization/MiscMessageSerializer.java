@@ -63,6 +63,7 @@ public class MiscMessageSerializer extends SerializerWithStringManifest implemen
     private static final String REMOTE_WATCHER_HB_RESP_MANIFEST = "RWHR";
     private static final String LOCAL_SCOPE_MANIFEST = "LS";
     private static final String REMOTE_SCOPE_MANIFEST = "RS";
+    private static final String ACTOR_INIT_EXCEPTION_MANIFEST = "AIEX";
 
     private final ExtendedActorSystem system;
     private final int identifier;
@@ -96,6 +97,7 @@ public class MiscMessageSerializer extends SerializerWithStringManifest implemen
             case ActorRef ignored -> ACTOR_REF_MANIFEST;
             case Status.Success ignored -> STATUS_SUCCESS_MANIFEST;
             case Status.Failure ignored -> STATUS_FAILURE_MANIFEST;
+            case ActorInitializationException ignored -> ACTOR_INIT_EXCEPTION_MANIFEST;
             case Throwable ignored -> THROWABLE_MANIFEST;
             case PoisonPill ignored -> POISON_PILL_MANIFEST;
             case Kill ignored -> KILL_MANIFEST;
@@ -153,6 +155,7 @@ public class MiscMessageSerializer extends SerializerWithStringManifest implemen
                 case ACTOR_REF_MANIFEST -> deserializeActorRef(bytes);
                 case STATUS_SUCCESS_MANIFEST -> new Status.Success(decodePayload(bytes));
                 case STATUS_FAILURE_MANIFEST -> new Status.Failure((Throwable) decodePayload(bytes));
+                case ACTOR_INIT_EXCEPTION_MANIFEST -> deserializeActorInitializationException(bytes);
                 case THROWABLE_MANIFEST -> deserializeThrowable(bytes);
                 case POISON_PILL_MANIFEST -> PoisonPill.getInstance();
                 case KILL_MANIFEST -> Kill.getInstance();
@@ -351,7 +354,7 @@ public class MiscMessageSerializer extends SerializerWithStringManifest implemen
         if (t.getMessage() != null) {
             out.writeString(2, t.getMessage());
         }
-        if (t.getCause() != null) {
+        if (t.getCause() != null && t.getCause() != t) {
             out.writeByteArray(3, encodePayload(t.getCause()));
         }
         for (StackTraceElement ste : t.getStackTrace()) {
@@ -393,6 +396,15 @@ public class MiscMessageSerializer extends SerializerWithStringManifest implemen
         return result;
     }
 
+    private ActorInitializationException deserializeActorInitializationException(byte[] bytes)
+            throws IOException, NotSerializableException {
+        Throwable t = deserializeThrowable(bytes);
+        if (t instanceof ActorInitializationException aie) {
+            return aie;
+        }
+        return ActorInitializationException.apply(null, t.getMessage(), t.getCause());
+    }
+
     private Throwable instantiateThrowable(String className, String message, Throwable cause) {
         try {
             Class<? extends Throwable> clazz = system.dynamicAccess().getClassFor(className, Throwable.class);
@@ -414,7 +426,9 @@ public class MiscMessageSerializer extends SerializerWithStringManifest implemen
             if (cause != null) t.initCause(cause);
             return t;
         } catch (Throwable ignored) {
-            return ActorInitializationException.apply(null, message != null ? message : className, cause);
+            return ActorInitializationException.apply(
+                    null, "ThrowableNotSerializableException[" + className + "]: "
+                            + (message != null ? message : className), cause);
         }
     }
 

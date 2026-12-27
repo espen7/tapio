@@ -50,6 +50,7 @@ public class RemoteActorRefProvider extends ActorRefProvider {
     private final LocalActorRefProvider local;
     private final RemoteSettings remoteSettings;
     private final LoggingAdapter log;
+    private final RemoteDeadLetterActorRef deadLetters;
     private volatile Remoting transport;
     private volatile RemoteDaemon remoteDaemon;
     private volatile ActorRef remoteWatcher;
@@ -65,6 +66,8 @@ public class RemoteActorRefProvider extends ActorRefProvider {
         this.local = new LocalActorRefProvider(system);
         this.remoteSettings = new RemoteSettings(system.settings().config());
         this.log = Logging.getLogger(system, this, getClass());
+        this.deadLetters = new RemoteDeadLetterActorRef(
+                this, local.rootPath().child("deadLetters"), system.eventStream());
     }
 
     /**
@@ -131,7 +134,7 @@ public class RemoteActorRefProvider extends ActorRefProvider {
 
     @Override
     public ActorRef deadLetters() {
-        return local.deadLetters();
+        return deadLetters;
     }
 
     @Override
@@ -156,23 +159,32 @@ public class RemoteActorRefProvider extends ActorRefProvider {
         local.init(sys);
         Remoting remoting = new Remoting(sys, this);
         this.transport = remoting;
-        remoting.start();
 
         ActorRef terminator = new MinimalTerminator(remoting);
         this.remoteDaemon = new RemoteDaemon(
                 sys,
-                new RootActorPath(remoting.defaultAddress(), "/remote"),
+                local.rootPath().child("remote"),
                 local.rootGuardian(),
                 (InternalActorRef) terminator,
-                log);
+                log,
+                remoteSettings.UntrustedMode);
+        local.registerExtraNames(Map.of("remote", remoteDaemon));
 
-        FailureDetectorRegistry<Address> fdRegistry = new DefaultFailureDetectorRegistry<>(
-                () -> createFailureDetector(
-                        remoteSettings.WatchFailureDetectorImplementationClass,
-                        remoteSettings.WatchFailureDetectorConfig,
-                        sys.eventStream()));
-        this.remoteWatcher = createRemoteWatcher(sys, fdRegistry);
+        remoting.start();
+
+        if (hasClusterOrUseUnsafe()) {
+            FailureDetectorRegistry<Address> fdRegistry = new DefaultFailureDetectorRegistry<>(
+                    () -> createFailureDetector(
+                            remoteSettings.WatchFailureDetectorImplementationClass,
+                            remoteSettings.WatchFailureDetectorConfig,
+                            sys.eventStream()));
+            this.remoteWatcher = createRemoteWatcher(sys, fdRegistry);
+        }
         local.systemGuardian().tell(SystemGuardian.RegisterTerminationHook.INSTANCE, terminator);
+    }
+
+    private boolean hasClusterOrUseUnsafe() {
+        return system.settings().HasCluster || remoteSettings.UseUnsafeRemoteFeaturesWithoutCluster;
     }
 
     protected ActorRef createRemoteWatcher(ActorSystemImpl sys, FailureDetectorRegistry<Address> fdRegistry) {
@@ -235,16 +247,92 @@ public class RemoteActorRefProvider extends ActorRefProvider {
             return local.actorOf(sys, props, supervisor, path, true, deploy, lookupDeploy, async);
         }
         Deploy effectiveDeploy = deploy.orElse(props.deploy());
-        if (effectiveDeploy.scope() instanceof RemoteScope(Address node) && !hasAddress(node)) {
-            ActorPath remotePath = new RootActorPath(node, "/remote").descendant(
-                    List.of(path.toStringWithoutAddress().split("/")));
-            RemoteActorRef remoteRef = new RemoteActorRef(
-                    transport, localAddressForRemote(node), remotePath, supervisor);
-            ActorRef peerDaemon = resolveActorRef(new RootActorPath(node, "/remote"));
-            peerDaemon.tell(new DaemonMsgCreate(props, effectiveDeploy, remotePath.toString(), supervisor), supervisor);
-            return remoteRef;
+        if (effectiveDeploy.scope() instanceof RemoteScope(Address node)) {
+            if (hasAddress(node)) {
+                return local.actorOf(sys, props, supervisor, path, false, deploy, lookupDeploy, async);
+            }
+            if (props.deploy().scope() == io.github.espen7.tapio.actor.LocalScope.INSTANCE) {
+                throw new ConfigurationException(
+                        "configuration problem while creating [" + path + "] for local-only Props");
+            }
+            if (!hasClusterOrUseUnsafe()) {
+                warnIfNotRemoteActorRef(path);
+                return local.actorOf(sys, props, supervisor, path, systemService, deploy, lookupDeploy, async);
+            }
+            try {
+                io.github.espen7.tapio.dispatch.MessageDispatcher dispatcher =
+                        sys.dispatchers().lookup(props.dispatcher());
+                sys.mailboxes().getMailboxType(props, dispatcher.configurator().config());
+            } catch (Throwable e) {
+                if (!io.github.espen7.tapio.util.NonFatal.apply(e)) {
+                    io.github.espen7.tapio.actor.ActorCell.throwUnchecked(e);
+                }
+                throw new ConfigurationException(
+                        "configuration problem while creating [" + path + "] with dispatcher ["
+                                + props.dispatcher() + "] and mailbox [" + props.mailbox() + "]", e);
+            }
+            Address localAddress = localAddressForRemote(node);
+            ActorPath rpath = new RootActorPath(node, "/")
+                    .child("remote")
+                    .child(localAddress.protocol())
+                    .child(localAddress.hostPort());
+            for (String elem : path.elements()) {
+                if (!elem.isEmpty()) {
+                    rpath = rpath.child(elem);
+                }
+            }
+            rpath = rpath.withUid(path.uid());
+            return new RemoteActorRef(
+                    transport, localAddress, rpath, supervisor, Optional.of(props), Optional.of(effectiveDeploy));
         }
         return local.actorOf(sys, props, supervisor, path, false, deploy, lookupDeploy, async);
+    }
+
+    /**
+     * INTERNAL API：向远端 {@code /remote} 守护容器发送创建指令。
+     */
+    @InternalApi
+    void useActorOnNode(RemoteActorRef ref, Props props, Deploy deploy, InternalActorRef supervisor) {
+        Address node = ref.path().address();
+        ActorRef peerDaemon = resolveActorRef(new RootActorPath(node, "/remote"));
+        peerDaemon.tell(new DaemonMsgCreate(props, deploy, ref.path().toSerializationFormat(), supervisor), supervisor);
+    }
+
+    /**
+     * 在不支持或不安全使用远程部署时输出告警。
+     *
+     * @param path 目标路径
+     */
+    protected void warnIfNotRemoteActorRef(ActorPath path) {
+        log.warning("Remote deploy of [{}] is not allowed, falling back to local.", path);
+    }
+
+    /**
+     * INTERNAL API：在反序列化入站远程消息时，使用已知本地地址解析 ActorRef。
+     *
+     * @param path 序列化路径
+     * @param localAddress 对应的本地监听地址
+     * @return 解析后的内部 ActorRef
+     */
+    @InternalApi
+    public InternalActorRef resolveActorRefWithLocalAddress(String path, Address localAddress) {
+        try {
+            ActorPath parsed = ActorPath.fromString(path);
+            if (hasAddress(parsed.address())) {
+                List<String> elements = parsed.elements();
+                if (elements.isEmpty() || (elements.size() == 1 && elements.getFirst().isEmpty())) {
+                    return local.rootGuardian();
+                }
+                if ("remote".equals(elements.getFirst())) {
+                    return remoteDaemon.getChild(elements.subList(1, elements.size()).iterator());
+                }
+                return local.resolveActorRef(local.rootGuardian(), elements);
+            }
+            return new RemoteActorRef(transport, localAddress, parsed, Nobody.INSTANCE);
+        } catch (java.net.MalformedURLException e) {
+            log.debug("Resolve (deserialization) of unknown (invalid) path [{}], using deadLetters.", path);
+            return deadLetters;
+        }
     }
 
     @Override
@@ -260,7 +348,7 @@ public class RemoteActorRefProvider extends ActorRefProvider {
     public ActorRef resolveActorRef(ActorPath path) {
         if (hasAddress(path.address())) {
             List<String> elements = path.elements();
-            if (elements.isEmpty()) {
+            if (elements.isEmpty() || (elements.size() == 1 && elements.getFirst().isEmpty())) {
                 return local.rootGuardian();
             }
             if ("remote".equals(elements.getFirst())) {
@@ -278,8 +366,11 @@ public class RemoteActorRefProvider extends ActorRefProvider {
 
     @Override
     public Optional<Address> getExternalAddressFor(Address address) {
+        if (local.rootPath().address().equals(address)) {
+            return Optional.of(local.rootPath().address());
+        }
         if (hasAddress(address)) {
-            return Optional.of(getDefaultAddress());
+            return Optional.of(address);
         }
         if (transport != null && transport.addresses().stream()
                 .anyMatch(a -> a.protocol().equals(address.protocol()))) {

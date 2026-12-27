@@ -62,9 +62,9 @@ public final class PromiseActorRef extends MinimalActorRef {
     private final String messageClassName;
     private final String refPathPrefix;
 
-    /* null 表示仍存活且尚未创建路径。其他状态与 Pekko 的状态机一致。 */
+    /** {@code null} 表示仍存活且尚未创建路径；其他状态与 Pekko 的状态机一致。 */
     private volatile Object state;
-    /* null 表示引用已停止，后续 Watch 直接收到终止通知。 */
+    /** {@code null} 表示引用已停止，后续 Watch 直接收到终止通知。 */
     private volatile Set<ActorRef> watchedBy = Set.of();
 
     private PromiseActorRef(ActorRefProvider provider, CompletableFuture<Object> result,

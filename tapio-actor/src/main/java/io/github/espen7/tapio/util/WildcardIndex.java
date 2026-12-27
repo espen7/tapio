@@ -79,7 +79,7 @@ public final class WildcardIndex<T> {
                     : doubleWildcardTree.findWithTerminalDoubleWildcard(elems.iterator());
         } else {
             WildcardTree<T> withSingleWildcard = wildcardTree.findWithSingleWildcard(elems.iterator());
-            found = withSingleWildcard.isEmpty()
+            found = withSingleWildcard.data().isEmpty()
                     ? doubleWildcardTree.findWithTerminalDoubleWildcard(elems.iterator())
                     : withSingleWildcard;
         }

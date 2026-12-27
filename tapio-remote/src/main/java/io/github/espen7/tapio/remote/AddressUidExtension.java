@@ -56,6 +56,6 @@ public final class AddressUidExtension extends AbstractExtensionId<AddressUidExt
 
     @Override
     public Uid createExtension(ExtendedActorSystem system) {
-        return new Uid(ThreadLocalRandom.current().nextLong());
+        return new Uid(ThreadLocalRandom.current().nextInt());
     }
 }

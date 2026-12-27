@@ -133,20 +133,35 @@ public final class ClusterSettings {
                 })
                 .toList();
         this.SeedNodeTimeout = cc.getDuration("seed-node-timeout");
-        this.RetryUnsuccessfulJoinAfter = cc.getDuration("retry-unsuccessful-join-after");
+        this.RetryUnsuccessfulJoinAfter = parseOptionalDuration(cc, "retry-unsuccessful-join-after")
+                .orElse(Duration.ZERO);
         this.ShutdownAfterUnsuccessfulJoinSeedNodes = parseOptionalDuration(
                 cc, "shutdown-after-unsuccessful-join-seed-nodes");
         this.SelfDataCenter = cc.getString("multi-data-center.self-data-center");
-        Set<String> rolesSet = new HashSet<>(cc.getStringList("roles"));
+        Set<String> rolesSet = new HashSet<>();
+        for (String role : cc.getStringList("roles")) {
+            if (role.startsWith(DcRolePrefix)) {
+                throw new ConfigurationException(
+                        "Roles starting with '" + DcRolePrefix + "' are reserved for data centers: [" + role + "]");
+            }
+            rolesSet.add(role);
+        }
         rolesSet.add(DcRolePrefix + this.SelfDataCenter);
         this.Roles = Set.copyOf(rolesSet);
         this.AppVersion = cc.getString("app-version");
         this.MinNrOfMembers = cc.getInt("min-nr-of-members");
+        if (this.MinNrOfMembers < 1) {
+            throw new ConfigurationException("min-nr-of-members must be >= 1");
+        }
         Map<String, Integer> roleMins = new HashMap<>();
         Config roleCfg = cc.getConfig("role");
         for (String r : roleCfg.root().keySet()) {
             if (roleCfg.hasPath(r + ".min-nr-of-members")) {
-                roleMins.put(r, roleCfg.getInt(r + ".min-nr-of-members"));
+                int min = roleCfg.getInt(r + ".min-nr-of-members");
+                if (min < 1) {
+                    throw new ConfigurationException("role." + r + ".min-nr-of-members must be >= 1");
+                }
+                roleMins.put(r, min);
             }
         }
         this.MinNrOfMembersOfRole = Map.copyOf(roleMins);
@@ -158,10 +173,20 @@ public final class ClusterSettings {
         this.PublishStatsInterval = parseOptionalDuration(cc, "publish-stats-interval");
         this.UseDispatcher = cc.getString("use-dispatcher");
         this.GossipDifferentViewProbability = cc.getDouble("gossip-different-view-probability");
+        if (this.GossipDifferentViewProbability < 0.0 || this.GossipDifferentViewProbability > 1.0) {
+            throw new ConfigurationException("gossip-different-view-probability must be between 0.0 and 1.0");
+        }
         this.ReduceGossipDifferentViewProbability = cc.getInt("reduce-gossip-different-view-probability");
         this.CrossDcConnections = cc.getInt("multi-data-center.cross-data-center-connections");
         this.CrossDcGossipProbability = cc.getDouble("multi-data-center.cross-data-center-gossip-probability");
-        this.AllowWeaklyUpAfter = parseOptionalDuration(cc, "allow-weakly-up-members");
+        String weaklyUpRaw = cc.getString("allow-weakly-up-members").toLowerCase(Locale.ROOT);
+        if ("on".equals(weaklyUpRaw) || "true".equals(weaklyUpRaw)) {
+            this.AllowWeaklyUpAfter = Optional.of(Duration.ofSeconds(7));
+        } else if ("off".equals(weaklyUpRaw) || "false".equals(weaklyUpRaw)) {
+            this.AllowWeaklyUpAfter = Optional.empty();
+        } else {
+            this.AllowWeaklyUpAfter = Optional.of(cc.getDuration("allow-weakly-up-members"));
+        }
         this.AllowWeaklyUpMembers = this.AllowWeaklyUpAfter.isPresent();
         this.WeaklyUpAfter = this.AllowWeaklyUpAfter.orElse(Duration.ZERO);
         this.PruneGossipTombstonesAfter = cc.getDuration("prune-gossip-tombstones-after");
@@ -190,6 +215,9 @@ public final class ClusterSettings {
         this.HeartbeatInterval = FailureDetectorConfig.getDuration("heartbeat-interval");
         this.HeartbeatExpectedResponseAfter = FailureDetectorConfig.getDuration("expected-response-after");
         this.MonitoredByNrOfMembers = FailureDetectorConfig.getInt("monitored-by-nr-of-members");
+        if (this.MonitoredByNrOfMembers < 1) {
+            throw new ConfigurationException("monitored-by-nr-of-members must be >= 1");
+        }
     }
 
     private static Optional<Duration> parseOptionalDuration(Config cfg, String path) {

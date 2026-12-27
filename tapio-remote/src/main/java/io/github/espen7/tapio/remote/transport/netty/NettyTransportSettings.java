@@ -90,12 +90,19 @@ public final class NettyTransportSettings {
             case "on", "true" -> true;
             default -> false;
         };
-        this.SendBufferSize = config.getBytes("send-buffer-size").intValue();
-        this.ReceiveBufferSize = config.getBytes("receive-buffer-size").intValue();
-        this.WriteBufferHighWaterMark = config.getBytes("write-buffer-high-water-mark").intValue();
-        this.WriteBufferLowWaterMark = config.getBytes("write-buffer-low-water-mark").intValue();
+        this.SendBufferSize = validateNonNegative(config.getBytes("send-buffer-size").intValue(), "send-buffer-size");
+        this.ReceiveBufferSize = validateNonNegative(config.getBytes("receive-buffer-size").intValue(), "receive-buffer-size");
+        this.WriteBufferHighWaterMark = validateNonNegative(config.getBytes("write-buffer-high-water-mark").intValue(), "write-buffer-high-water-mark");
+        this.WriteBufferLowWaterMark = validateNonNegative(config.getBytes("write-buffer-low-water-mark").intValue(), "write-buffer-low-water-mark");
         this.ServerSocketWorkerPoolSize = computePoolSize(config.getConfig("server-socket-worker-pool"));
         this.ClientSocketWorkerPoolSize = computePoolSize(config.getConfig("client-socket-worker-pool"));
+    }
+
+    private static int validateNonNegative(int value, String key) {
+        if (value < 0) {
+            throw new ConfigurationException("Setting '" + key + "' must be >= 0, got " + value);
+        }
+        return value;
     }
 
     private static int computePoolSize(Config poolCfg) {

@@ -92,7 +92,9 @@ public final class MessageSerializer {
                     serializer.identifier(),
                     manifestBytes);
         } catch (Throwable t) {
-            if (!NonFatal.apply(t)) throw (Error) t;
+            if (!NonFatal.apply(t)) {
+                io.github.espen7.tapio.actor.ActorCell.throwUnchecked(t);
+            }
             throw new SerializationException(
                     "Failed to serialize remote message [" + (message == null ? "null" : message.getClass())
                             + "] using serializer [" + serializer.getClass() + "].",

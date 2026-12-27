@@ -16,6 +16,8 @@ import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.ActorSystem;
 import io.github.espen7.tapio.cluster.Cluster;
 import io.github.espen7.tapio.cluster.MemberStatus;
+import io.github.espen7.tapio.event.Logging;
+import io.github.espen7.tapio.event.LoggingAdapter;
 import io.github.espen7.tapio.pattern.AskTimeoutException;
 import io.github.espen7.tapio.pattern.Patterns;
 
@@ -26,13 +28,17 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * 集群分片健康检查，验证已配置的 {@link ShardRegion} 是否已成功向协调器注册。
  */
 public final class ClusterShardingHealthCheck implements Supplier<CompletionStage<Boolean>> {
 
+    private static final CompletableFuture<Boolean> SUCCESS = CompletableFuture.completedFuture(true);
+
     private final ActorSystem system;
+    private final LoggingAdapter log;
     private final ClusterShardingHealthCheckSettings settings;
     private final Function<String, ActorRef> shardRegionProvider;
 
@@ -52,49 +58,73 @@ public final class ClusterShardingHealthCheck implements Supplier<CompletionStag
             ClusterShardingHealthCheckSettings settings,
             Function<String, ActorRef> shardRegionProvider) {
         this.system = system;
+        this.log = Logging.getLogger(system, ClusterShardingHealthCheck.class.getName(),
+                ClusterShardingHealthCheck.class);
         this.settings = settings;
         this.shardRegionProvider = shardRegionProvider;
     }
 
+    private boolean isMemberUp() {
+        MemberStatus memberStatus = Cluster.get(system).selfMember().status();
+        return memberStatus != MemberStatus.Joining && memberStatus != MemberStatus.Removed;
+    }
+
     @Override
     public CompletionStage<Boolean> get() {
-        if (registered || settings.names().isEmpty()) {
-            return CompletableFuture.completedFuture(true);
+        if (settings.names().isEmpty() || registered) {
+            return SUCCESS;
         }
-        MemberStatus status = Cluster.get(system).selfMember().status();
-        if (status == MemberStatus.Up || status == MemberStatus.WeaklyUp) {
-            if (startedTimestamp == 0L) {
-                startedTimestamp = System.nanoTime();
-            } else if (System.nanoTime() - startedTimestamp >= settings.disabledAfter().toNanos()) {
-                registered = true;
-                return CompletableFuture.completedFuture(true);
-            }
+        if (startedTimestamp != 0L
+                && System.currentTimeMillis() > startedTimestamp + settings.disabledAfter().toMillis()) {
+            return SUCCESS;
         }
-        List<CompletableFuture<Boolean>> checks = new ArrayList<>();
+        if (startedTimestamp == 0L && isMemberUp()) {
+            startedTimestamp = System.currentTimeMillis();
+        }
+        List<CompletableFuture<ShardRegion.ShardRegionStatus>> checks = new ArrayList<>();
         for (String name : settings.names()) {
             ActorRef region = shardRegionProvider.apply(name);
-            CompletableFuture<Boolean> f = Patterns
-                    .ask(region, ShardRegion.GetCurrentRegions.INSTANCE, settings.timeout())
+            CompletableFuture<ShardRegion.ShardRegionStatus> f = Patterns
+                    .ask(region, ShardRegion.GetShardRegionStatus.INSTANCE, settings.timeout())
                     .toCompletableFuture()
-                    .thenApply(resp -> resp instanceof ShardRegion.CurrentRegions cr && !cr.regions().isEmpty())
-                    .exceptionally(err -> {
-                        Throwable cause = err instanceof CompletionException ce ? ce.getCause() : err;
-                        if (cause instanceof AskTimeoutException) {
-                            return false;
-                        }
-                        if (err instanceof RuntimeException re) {
-                            throw re;
-                        }
-                        throw new CompletionException(cause);
-                    });
+                    .thenApply(resp -> (ShardRegion.ShardRegionStatus) resp);
             checks.add(f);
         }
-        return CompletableFuture.allOf(checks.toArray(CompletableFuture[]::new)).thenApply(v -> {
-            boolean allOk = checks.stream().allMatch(CompletableFuture::join);
-            if (allOk) {
-                registered = true;
-            }
-            return allOk;
-        });
+        return CompletableFuture.allOf(checks.toArray(CompletableFuture[]::new))
+                .thenApply(ignored -> {
+                    List<ShardRegion.ShardRegionStatus> allResponses = checks.stream()
+                            .map(CompletableFuture::join)
+                            .toList();
+                    boolean allRegistered = allResponses.stream()
+                            .allMatch(ShardRegion.ShardRegionStatus::registeredWithCoordinator);
+                    if (!allRegistered && log.isInfoEnabled()) {
+                        String pending = allResponses.stream()
+                                .filter(r -> !r.registeredWithCoordinator())
+                                .map(ShardRegion.ShardRegionStatus::typeName)
+                                .collect(Collectors.joining(","));
+                        log.info(
+                                "Not all shard regions have registered with coordinator. Still to register: [{}]",
+                                pending);
+                    }
+                    if (allRegistered) {
+                        registered = true;
+                    }
+                    return allRegistered;
+                })
+                .exceptionally(err -> {
+                    Throwable cause = err instanceof CompletionException ce ? ce.getCause() : err;
+                    if (cause instanceof AskTimeoutException) {
+                        if (log.isDebugEnabled()) {
+                            log.debug(
+                                    "Shard regions [{}] did not respond in time. Failing health check.",
+                                    String.join(",", settings.names()));
+                        }
+                        return false;
+                    }
+                    if (err instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    throw new CompletionException(cause);
+                });
     }
 }

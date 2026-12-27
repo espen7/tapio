@@ -218,6 +218,9 @@ public class CircuitBreaker {
         CompletionStage<T> stage;
         try {
             stage = body.get();
+            if (stage == null) {
+                throw new NullPointerException("CircuitBreaker body returned null CompletionStage");
+            }
         } catch (Throwable error) {
             if (!NonFatal.apply(error)) throw error;
             if (callTimeout.isZero() || Boolean.TRUE.equals(defineFailure.apply(null, error))) {
@@ -306,7 +309,9 @@ public class CircuitBreaker {
         }
     }
 
-    // ── State Implementations ──────────────────────────────────────────────────
+    /**
+     * 熔断器状态实现。
+     */
 
     final class ClosedState extends AtomicInteger implements State {
         private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
@@ -357,11 +362,16 @@ public class CircuitBreaker {
             Duration currentTimeout = currentResetTimeout.get();
             scheduler.scheduleOnce(currentTimeout, () -> attemptReset(), executor);
             double rnd = 1.0 + ThreadLocalRandom.current().nextDouble() * randomFactor;
-            double nextNanos = currentTimeout.toNanos() * exponentialBackoffFactor * rnd;
-            if (Double.isFinite(nextNanos) && nextNanos < maxResetTimeout.toNanos()) {
+            double nextNanos = toNanosDouble(currentTimeout) * exponentialBackoffFactor * rnd;
+            double maxNanos = toNanosDouble(maxResetTimeout);
+            if (Double.isFinite(nextNanos) && nextNanos < maxNanos && nextNanos <= Long.MAX_VALUE) {
                 Duration nextTimeout = Duration.ofNanos((long) nextNanos);
                 swapResetTimeout(currentTimeout, nextTimeout);
             }
+        }
+
+        private static double toNanosDouble(Duration duration) {
+            return duration.getSeconds() * 1_000_000_000.0 + duration.getNano();
         }
 
         Duration remainingDuration() {
@@ -371,10 +381,12 @@ public class CircuitBreaker {
         }
 
         @Override
-        public void callSucceeds() { /* no-op */ }
+        public void callSucceeds() {
+        }
 
         @Override
-        public void callFails() { /* no-op */ }
+        public void callFails() {
+        }
     }
 
     final class HalfOpenState extends AtomicBoolean implements State {

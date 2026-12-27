@@ -47,6 +47,11 @@ public final class Member implements Comparable<Member>, Serializable {
      * 按加入顺序排序的成员比较器（最老节点排在最前；同 upNumber 时按地址及 uid 打破平局）。
      */
     public static final Comparator<Member> AGE_ORDERING = (a, b) -> {
+        if (!a.dataCenter.equals(b.dataCenter)) {
+            throw new IllegalArgumentException(
+                    "Comparing members of different data centers with AGE_ORDERING is not allowed. ["
+                            + a + "] vs. [" + b + "]");
+        }
         int upCmp = Integer.compare(a.upNumber, b.upNumber);
         if (upCmp != 0) {
             return upCmp;

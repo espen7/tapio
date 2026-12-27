@@ -140,6 +140,7 @@ public final class CoordinatedShutdown implements Extension {
     };
 
     private final Map<String, Phase> phases;
+    private final Set<String> knownPhases;
     private final List<String> orderedPhases;
     private final ConcurrentHashMap<String, StrictPhaseDefinition> registeredPhases = new ConcurrentHashMap<>();
     private final AtomicReference<Reason> runStarted = new AtomicReference<>();
@@ -159,8 +160,14 @@ public final class CoordinatedShutdown implements Extension {
         this.log = Logging.getLogger(system, CoordinatedShutdown.class.getSimpleName(), CoordinatedShutdown.class);
         Config config = system.settings().config();
         this.phases = phasesFromConfig(config);
+        Set<String> allKnown = new LinkedHashSet<>(this.phases.keySet());
+        for (Phase phase : this.phases.values()) {
+            allKnown.addAll(phase.dependsOn);
+        }
+        this.knownPhases = Collections.unmodifiableSet(allKnown);
         this.orderedPhases = computeOrderedPhases(this.phases);
-        if (config.getBoolean(ConfigKeys.COORDINATED_SHUTDOWN_RUN_BY_JVM_SHUTDOWN_HOOK)) {
+        if (system.settings().JvmShutdownHooks
+                && config.getBoolean(ConfigKeys.COORDINATED_SHUTDOWN_RUN_BY_JVM_SHUTDOWN_HOOK)) {
             this.jvmShutdownHook = addCancellableJvmShutdownHook(() -> {
                 runningJvmHook = true;
                 try {
@@ -274,7 +281,7 @@ public final class CoordinatedShutdown implements Extension {
             if (terminationWatcher == null) {
                 terminationWatcher = system.systemActorOf(
                         CoordinatedShutdownTerminationWatcher.props(),
-                        "CoordinatedShutdownTerminationWatcher");
+                        "coordinatedShutdownTerminationWatcher");
             }
             return terminationWatcher;
         }
@@ -520,6 +527,10 @@ public final class CoordinatedShutdown implements Extension {
                     });
                     return promise;
                 } catch (Throwable error) {
+                    if (!io.github.espen7.tapio.util.NonFatal.apply(error)) {
+                        promise.completeExceptionally(error);
+                        throw error;
+                    }
                     if (recover) {
                         log.warning("Task [{}] failed in CoordinatedShutdown: {}", task.name, error.getMessage());
                         promise.complete(Done.done());
@@ -538,6 +549,7 @@ public final class CoordinatedShutdown implements Extension {
         Cancellable timer;
         try {
             timer = system.scheduler().scheduleOnce(timeout, () -> {
+                if (value.isDone()) return;
                 if (recover) {
                     log.warning("Coordinated shutdown phase [{}] timed out after [{}]", phase, timeout);
                     timeoutFuture.complete(Done.done());
@@ -561,7 +573,9 @@ public final class CoordinatedShutdown implements Extension {
     }
 
     private void requirePhaseAndName(String phase, String taskName) {
-        if (!phases.containsKey(phase)) throw new IllegalArgumentException("Unknown phase [" + phase + "]");
+        if (!knownPhases.contains(phase)) throw new IllegalArgumentException(
+                "Unknown phase [" + phase + "], known phases [" + knownPhases + "]. "
+                        + "All phases (along with their optional dependencies) must be defined in configuration");
         if (taskName == null || taskName.isEmpty()) throw new IllegalArgumentException("Task name must not be empty");
     }
 

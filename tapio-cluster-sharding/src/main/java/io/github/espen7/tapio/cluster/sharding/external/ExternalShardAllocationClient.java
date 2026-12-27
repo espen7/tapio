@@ -32,4 +32,9 @@ public interface ExternalShardAllocationClient {
      * 批量更新多个分片的期望节点地址。
      */
     CompletionStage<Done> updateShardLocations(Map<String, Address> locations);
+
+    /**
+     * 查询当前所有已配置的分片期望节点地址。
+     */
+    CompletionStage<ShardLocations> getShardLocations();
 }

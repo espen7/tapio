@@ -15,8 +15,7 @@ package io.github.espen7.tapio.cluster.ddata;
 import io.github.espen7.tapio.annotation.InternalApi;
 
 /**
- * INTERNAL API：由 {@code ReplicatorMessageSerializer} 序列化的内部复制协议消息标记接口。
+ * 由 {@code ReplicatorMessageSerializer} 序列化的复制协议消息标记接口。
  */
-@InternalApi
-public interface ReplicatorMessage {
+public interface ReplicatorMessage extends java.io.Serializable {
 }

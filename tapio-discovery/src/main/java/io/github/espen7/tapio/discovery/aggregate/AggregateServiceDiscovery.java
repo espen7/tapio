@@ -66,7 +66,16 @@ public final class AggregateServiceDiscovery extends ServiceDiscovery {
         log.debug("Looking up [{}] with [{}]", lookup, current.method());
         return current.discovery().lookup(lookup, resolveTimeout).handleAsync((resolved, failure) -> {
             if (failure != null) {
-                log.error(failure, "[{}] Service discovery failed. Trying next discovery method", current.method());
+                Throwable cause = failure instanceof java.util.concurrent.CompletionException && failure.getCause() != null
+                        ? failure.getCause()
+                        : failure;
+                if (!io.github.espen7.tapio.util.NonFatal.apply(cause)) {
+                    if (cause instanceof Error error) {
+                        throw error;
+                    }
+                    io.github.espen7.tapio.actor.ActorCell.throwUnchecked(cause);
+                }
+                log.error(cause, "[{}] Service discovery failed. Trying next discovery method", current.method());
                 return lookupSequential(index + 1, lookup, resolveTimeout);
             }
             if (resolved.addresses().isEmpty()) {

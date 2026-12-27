@@ -135,8 +135,13 @@ public final class RetrySupport {
             return current;
         }
         return current.handleAsync((value, error) -> {
-            if (error != null && !NonFatal.apply(error)) {
-                return CompletableFuture.<T>failedFuture(error);
+            if (error != null) {
+                Throwable unwrapped = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
+                        ? error.getCause()
+                        : error;
+                if (!NonFatal.apply(unwrapped)) {
+                    return CompletableFuture.<T>failedFuture(unwrapped);
+                }
             }
             if (!shouldRetry.test(value, error)) {
                 return error != null

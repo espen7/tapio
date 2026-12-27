@@ -66,6 +66,11 @@ public final class ForkJoinExecutorConfigurator extends ExecutorServiceConfigura
     }
 
     @Override
+    public int virtualThreadStartNumber() {
+        return virtualThreadStartNumber;
+    }
+
+    @Override
     public ExecutorServiceFactory createExecutorServiceFactory(String id, ThreadFactory threadFactory) {
         ThreadFactory namedFactory = threadFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.withName(monitorable.name() + "-" + id)

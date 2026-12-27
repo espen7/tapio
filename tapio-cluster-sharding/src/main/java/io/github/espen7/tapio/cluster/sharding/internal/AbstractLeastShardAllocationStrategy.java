@@ -20,6 +20,7 @@ import io.github.espen7.tapio.cluster.ClusterEvent;
 import io.github.espen7.tapio.cluster.Member;
 import io.github.espen7.tapio.cluster.sharding.ShardAllocationStrategy;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -59,7 +60,23 @@ public abstract class AbstractLeastShardAllocationStrategy
             Map<ActorRef, List<String>> currentShardAllocations) {
         List<RegionEntry> regionEntries = regionEntriesFor(currentShardAllocations);
         if (regionEntries.isEmpty()) {
-            return CompletableFuture.completedFuture(requester);
+            ActorSystem sys = this.system;
+            if (sys == null) {
+                return CompletableFuture.completedFuture(requester);
+            }
+            CompletableFuture<ActorRef> retry = new CompletableFuture<>();
+            sys.scheduler().scheduleOnce(
+                    Duration.ofMillis(50),
+                    () -> allocateShard(requester, shardId, currentShardAllocations)
+                            .whenComplete((ref, err) -> {
+                                if (err != null) {
+                                    retry.completeExceptionally(err);
+                                } else {
+                                    retry.complete(ref);
+                                }
+                            }),
+                    sys.dispatcher());
+            return retry;
         }
         RegionEntry chosen = mostSuitableRegion(regionEntries);
         return CompletableFuture.completedFuture(chosen.region());

@@ -252,6 +252,17 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
         return baos.toByteArray();
     }
 
+    private static Config parseRestrictedConfig(String rendered) {
+        if (rendered.contains("include ") || rendered.contains("${")) {
+            throw new IllegalArgumentException(
+                    "Restricted remote config must not contain includes or substitutions");
+        }
+        return ConfigFactory.parseString(
+                rendered,
+                com.typesafe.config.ConfigParseOptions.defaults()
+                        .setSyntax(com.typesafe.config.ConfigSyntax.JSON));
+    }
+
     private static InternalClusterAction.InitJoin decodeInitJoin(CodedInputStream in) throws IOException {
         Config cfg = ConfigFactory.empty();
         int tag;
@@ -259,7 +270,7 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
             if (WireFormat.getTagFieldNumber(tag) == 1) {
                 String rendered = in.readString();
                 if (!rendered.isEmpty()) {
-                    cfg = ConfigFactory.parseString(rendered);
+                    cfg = parseRestrictedConfig(rendered);
                 }
             } else {
                 in.skipField(tag);
@@ -308,7 +319,8 @@ public class ClusterMessageSerializer extends SerializerWithStringManifest imple
             case CONFIG_CHECK_INCOMPATIBLE -> InternalClusterAction.IncompatibleConfig.INSTANCE;
             case CONFIG_CHECK_UNSUPPORTED -> InternalClusterAction.ConfigCheckUnsupportedByJoiningNode.INSTANCE;
             case CONFIG_CHECK_COMPATIBLE ->
-                    new InternalClusterAction.CompatibleConfig(ConfigFactory.parseString(configRendered));
+                    new InternalClusterAction.CompatibleConfig(
+                            configRendered.isEmpty() ? ConfigFactory.empty() : parseRestrictedConfig(configRendered));
             default -> InternalClusterAction.UncheckedConfig.INSTANCE;
         };
         return new InternalClusterAction.InitJoinAck(addr, configCheck);

@@ -33,11 +33,14 @@ public final class Props implements Serializable {
 
     private final Deploy deploy;
     private final Class<? extends Actor> clazz;
+    private final java.util.List<Object> args;
     private final Creator<? extends Actor> creator;
 
-    private Props(Deploy deploy, Class<? extends Actor> clazz, Creator<? extends Actor> creator) {
+    private Props(Deploy deploy, Class<? extends Actor> clazz, java.util.List<Object> args,
+                  Creator<? extends Actor> creator) {
         this.deploy = deploy;
         this.clazz = clazz;
+        this.args = args;
         this.creator = creator;
     }
 
@@ -58,7 +61,11 @@ public final class Props implements Serializable {
     }
 
     private Props(Class<? extends Actor> clazz, Creator<? extends Actor> creator) {
-        this(Deploy.local, clazz, creator);
+        this(Deploy.local, clazz, java.util.List.of(), creator);
+    }
+
+    private Props(Class<? extends Actor> clazz, java.util.List<Object> args, Creator<? extends Actor> creator) {
+        this(Deploy.local, clazz, args, creator);
     }
 
     /**
@@ -90,7 +97,9 @@ public final class Props implements Serializable {
     public static Props create(Class<? extends Actor> clazz, Object... args) {
         validate(clazz);
         Object[] constructorArgs = args.clone();
-        return new Props(clazz, () -> {
+        java.util.List<Object> argsList = java.util.Collections.unmodifiableList(
+                java.util.Arrays.asList(constructorArgs.clone()));
+        return new Props(clazz, argsList, () -> {
             Constructor<?> selected = null;
             for (Constructor<?> constructor : clazz.getDeclaredConstructors()) {
                 if (!matches(constructor.getParameterTypes(), constructorArgs)) continue;
@@ -171,6 +180,15 @@ public final class Props implements Serializable {
     }
 
     /**
+     * 返回构造 Actor 时传入的参数列表（不可变，允许元素为 {@code null}）。
+     *
+     * @return 构造参数列表
+     */
+    public java.util.List<Object> args() {
+        return args;
+    }
+
+    /**
      * 返回 Props 中的部署配置。
      *
      * @return 不可变的部署配置
@@ -206,7 +224,7 @@ public final class Props implements Serializable {
      * @return 合并部署配置后的新 Props
      */
     public Props withDeploy(Deploy d) {
-        return new Props(d.withFallback(deploy), clazz, creator);
+        return new Props(d.withFallback(deploy), clazz, args, creator);
     }
 
     /**
@@ -217,7 +235,7 @@ public final class Props implements Serializable {
      */
     public Props withDispatcher(String d) {
         if (Deploy.NoDispatcherGiven.equals(deploy.dispatcher()) || !d.equals(deploy.dispatcher())) {
-            return new Props(new Deploy(deploy.path(), deploy.scope(), d, deploy.mailbox()), clazz, creator);
+            return new Props(new Deploy(deploy.path(), deploy.scope(), d, deploy.mailbox()), clazz, args, creator);
         }
         return this;
     }
@@ -230,7 +248,7 @@ public final class Props implements Serializable {
      */
     public Props withMailbox(String m) {
         if (Deploy.NoMailboxGiven.equals(deploy.mailbox()) || !m.equals(deploy.mailbox())) {
-            return new Props(new Deploy(deploy.path(), deploy.scope(), deploy.dispatcher(), m), clazz, creator);
+            return new Props(new Deploy(deploy.path(), deploy.scope(), deploy.dispatcher(), m), clazz, args, creator);
         }
         return this;
     }

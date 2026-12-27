@@ -19,10 +19,11 @@ import io.github.espen7.tapio.actor.Extension;
 import io.github.espen7.tapio.actor.ExtensionId;
 import io.github.espen7.tapio.actor.ExtensionIdProvider;
 
+import java.util.Map;
 import java.util.Set;
 
 /**
- * 返回当前 {@link io.github.espen7.tapio.actor.ActorSystem} 已绑定监听地址集合的扩展。
+ * 返回当前 {@link io.github.espen7.tapio.actor.ActorSystem} 已绑定监听地址映射的扩展。
  */
 public final class BoundAddressesExtension extends AbstractExtensionId<BoundAddressesExtension.BoundAddresses>
         implements ExtensionIdProvider {
@@ -34,7 +35,7 @@ public final class BoundAddressesExtension extends AbstractExtensionId<BoundAddr
     }
 
     /**
-     * 已绑定地址集合扩展实例。
+     * 已绑定地址映射扩展实例。
      */
     public static final class BoundAddresses implements Extension {
         private final ExtendedActorSystem system;
@@ -44,15 +45,17 @@ public final class BoundAddressesExtension extends AbstractExtensionId<BoundAddr
         }
 
         /**
-         * 返回已绑定的传输地址集合。
+         * 返回按协议分组的已绑定传输地址映射。
          *
-         * @return 不可变地址集合
+         * @return 协议到不可变地址集合的映射
          */
-        public Set<Address> boundAddresses() {
-            if (system.provider() instanceof RemoteActorRefProvider rarp) {
-                return rarp.transport().addresses();
+        public Map<String, Set<Address>> boundAddresses() {
+            if (system.provider() instanceof RemoteActorRefProvider rarp
+                    && rarp.transport() instanceof Remoting remoting) {
+                return remoting.boundAddresses();
             }
-            return Set.of(system.provider().getDefaultAddress());
+            Address addr = system.provider().getDefaultAddress();
+            return Map.of(addr.protocol(), Set.of(addr));
         }
     }
 

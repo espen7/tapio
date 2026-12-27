@@ -211,19 +211,17 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
             handleSupervise(child, async);
             publishLifecycle("now supervising " + child);
         } else {
-            system.eventStream().publish(new Error(self.path().toString(), actorClass(),
+            publish(new Error(self.path().toString(), actorClass(),
                     "received Supervise from unregistered child " + child + ", this will not end well"));
         }
     }
 
     ChildRestartStats initChild(ActorRef child) {
-        if (!(child instanceof ActorRefWithCell)) return null;
         String name = child.path().name();
         for (; ; ) {
             ChildrenContainer current = childrenRefs();
-            if (current.isTerminating()) return null;
             var existing = current.getByName(name);
-            if (existing instanceof ChildRestartStats stats && stats.child().equals(child)) return stats;
+            if (existing instanceof ChildRestartStats stats) return stats;
             if (existing != ChildNameReserved.INSTANCE) return null;
             ChildRestartStats childStats = new ChildRestartStats(child);
             if (swapChildrenRefs(current, current.add(name, childStats))) return childStats;
@@ -274,20 +272,25 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
     }
 
     private void watchedActorTerminated(DeathWatchNotification notification) {
-        Optional<Object> customMessage = watching.remove(notification.actor);
-        if (customMessage != null && !childrenRefs().isTerminating()) {
-            sendMessage(new Terminated(notification.actor, notification.existenceConfirmed, notification.addressTerminated),
-                    notification.actor);
-            terminatedQueued.putIfAbsent(notification.actor, customMessage);
+        Optional<Object> customMessage = watching.get(notification.actor);
+        if (customMessage != null) {
+            maintainAddressTerminatedSubscription(notification.actor, () -> watching.remove(notification.actor));
+            if (!childrenRefs().isTerminating()) {
+                sendMessage(new Terminated(notification.actor, notification.existenceConfirmed, notification.addressTerminated),
+                        notification.actor);
+                terminatedQueued.putIfAbsent(notification.actor, customMessage);
+            }
         }
         if (childrenRefs().getByRef(notification.actor) != null) handleChildTerminated(notification.actor);
     }
 
     protected void addressTerminated(Address address) {
-        Set<ActorRef> remaining = new HashSet<>(watchedBy);
-        if (remaining.removeIf(ref -> address.equals(ref.path().address()))) {
-            watchedBy = Set.copyOf(remaining);
-        }
+        maintainAddressTerminatedSubscription(null, () -> {
+            Set<ActorRef> remaining = new HashSet<>(watchedBy);
+            if (remaining.removeIf(ref -> address.equals(ref.path().address()))) {
+                watchedBy = Set.copyOf(remaining);
+            }
+        });
         for (ActorRef watched : watching.keySet()) {
             if (address.equals(watched.path().address())) {
                 self.sendSystemMessage(new DeathWatchNotification(
@@ -313,15 +316,17 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         boolean watcherSelf = watcher.equals(self);
         if (watcheeSelf && !watcherSelf) {
             if (!watchedBy.contains(watcher)) {
-                Set<ActorRef> updated = new HashSet<>(watchedBy);
-                updated.add(watcher);
-                watchedBy = Set.copyOf(updated);
-                publishLifecycle("now watched by " + watcher);
+                maintainAddressTerminatedSubscription(watcher, () -> {
+                    Set<ActorRef> updated = new HashSet<>(watchedBy);
+                    updated.add(watcher);
+                    watchedBy = Set.copyOf(updated);
+                    publishLifecycle("now watched by " + watcher);
+                });
             }
         } else if (!watcheeSelf && watcherSelf) {
             watch(watchee);
         } else {
-            system.eventStream().publish(new Warning(self.path().toString(), actorClass(),
+            publish(new Warning(self.path().toString(), actorClass(),
                     "BUG: illegal Watch(" + watchee + "," + watcher + ") for " + self));
         }
     }
@@ -331,24 +336,70 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         boolean watcherSelf = watcher.equals(self);
         if (watcheeSelf && !watcherSelf) {
             if (watchedBy.contains(watcher)) {
-                Set<ActorRef> updated = new HashSet<>(watchedBy);
-                updated.remove(watcher);
-                watchedBy = Set.copyOf(updated);
-                publishLifecycle("no longer watched by " + watcher);
+                maintainAddressTerminatedSubscription(watcher, () -> {
+                    Set<ActorRef> updated = new HashSet<>(watchedBy);
+                    updated.remove(watcher);
+                    watchedBy = Set.copyOf(updated);
+                    publishLifecycle("no longer watched by " + watcher);
+                });
             }
         } else if (!watcheeSelf && watcherSelf) {
             unwatch(watchee);
         } else {
-            system.eventStream().publish(new Warning(self.path().toString(), actorClass(),
+            publish(new Warning(self.path().toString(), actorClass(),
                     "BUG: illegal Unwatch(" + watchee + "," + watcher + ") for " + self));
         }
     }
 
-    private void sendTerminated(ActorRef watcher) {
-        if (watcher instanceof InternalActorRef internalWatcher) {
-            internalWatcher.sendSystemMessage(
+    protected void tellWatchersWeDied() {
+        if (!watchedBy.isEmpty()) {
+            try {
+                for (ActorRef watcher : watchedBy) {
+                    sendTerminatedIfLocalMatches(watcher, false);
+                }
+                for (ActorRef watcher : watchedBy) {
+                    sendTerminatedIfLocalMatches(watcher, true);
+                }
+            } finally {
+                maintainAddressTerminatedSubscription(null, () -> watchedBy = Set.of());
+            }
+        }
+    }
+
+    private void sendTerminatedIfLocalMatches(ActorRef watcher, boolean ifLocal) {
+        if (watcher instanceof ActorRefScope scope && scope.isLocal() == ifLocal && !watcher.equals(parent)) {
+            ((InternalActorRef) watcher).sendSystemMessage(
                     new DeathWatchNotification(self, true, false));
         }
+    }
+
+    private void maintainAddressTerminatedSubscription(ActorRef change, Runnable block) {
+        if (isNonLocal(change)) {
+            boolean had = hasNonLocalAddress();
+            block.run();
+            boolean has = hasNonLocalAddress();
+            if (had && !has) {
+                io.github.espen7.tapio.event.AddressTerminatedTopic.INSTANCE.get(system).unsubscribe(self);
+            } else if (!had && has) {
+                io.github.espen7.tapio.event.AddressTerminatedTopic.INSTANCE.get(system).subscribe(self);
+            }
+        } else {
+            block.run();
+        }
+    }
+
+    private static boolean isNonLocal(ActorRef ref) {
+        return ref == null || (ref instanceof InternalActorRef internal && !internal.isLocal());
+    }
+
+    private boolean hasNonLocalAddress() {
+        for (ActorRef ref : watching.keySet()) {
+            if (isNonLocal(ref)) return true;
+        }
+        for (ActorRef ref : watchedBy) {
+            if (isNonLocal(ref)) return true;
+        }
+        return false;
     }
 
     /**
@@ -504,12 +555,12 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
                 } catch (Throwable e) {
                     if (e instanceof InterruptedException) {
                         Thread.currentThread().interrupt();
-                        system.eventStream().publish(new Error(
+                        publish(new Error(
                                 e, self.path().toString(), owner.getClass(),
                                 "timer cleanup failed during actor creation"));
                     } else {
                         if (!io.github.espen7.tapio.util.NonFatal.apply(e)) throw e;
-                        system.eventStream().publish(new Error(
+                        publish(new Error(
                                 e, self.path().toString(), owner.getClass(),
                                 "timer cleanup failed during actor creation"));
                     }
@@ -550,7 +601,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
             behaviorStack.clear();
             Actor instance = props().newActor();
             if (instance == null)
-                throw new ActorInitializationException("Actor instance passed to actorOf can't be null");
+                throw ActorInitializationException.apply(self, "Actor instance passed to actorOf can't be null", null);
             if (behaviorStack.isEmpty()) behaviorStack.push(instance.receive());
             _actor = instance;
             return instance;
@@ -585,7 +636,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
 
     public void autoReceiveMessage(Envelope messageHandle) throws Exception {
         if (system.debugAutoReceive()) {
-            system.eventStream().publish(new Debug(self.path().toString(), actorClass(),
+            publish(new Debug(self.path().toString(), actorClass(),
                     "received AutoReceiveMessage " + messageHandle));
         }
         Object message = messageHandle.message();
@@ -799,7 +850,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
     private void suspendChildren(Set<ActorRef> exceptFor) {
         for (ActorRef child : childrenRefs().children()) {
             if (!exceptFor.contains(child) && child instanceof InternalActorRef internalChild) {
-                internalChild.sendSystemMessage(new Suspend());
+                internalChild.suspend();
             }
         }
     }
@@ -808,7 +859,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         for (ActorRef child : childrenRefs().children()) {
             if (child instanceof InternalActorRef internalChild) {
                 Throwable cause = child.equals(perpetrator) ? causedByFailure : null;
-                internalChild.sendSystemMessage(new Resume(cause));
+                internalChild.resume(cause);
             }
         }
     }
@@ -859,6 +910,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         } catch (Throwable error) {
             rethrowIfFatal(error);
             handleInvokeFailure(error);
+            if (error instanceof InterruptedException) Thread.currentThread().interrupt();
         }
     }
 
@@ -955,13 +1007,13 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         currentMessage = Envelope.apply(failed, failed.child, system);
         ChildRestartStats child = childrenRefs().getByRef(failed.child);
         if (child == null) {
-            system.eventStream().publish(new Debug(self.path().toString(), actorClass(),
+            publish(new Debug(self.path().toString(), actorClass(),
                     "dropping Failed(" + failed.cause + ") from unknown child " + failed.child));
             currentMessage = null;
             return;
         }
         if (child.uid() != failed.uid) {
-            system.eventStream().publish(new Debug(self.path().toString(), actorClass(),
+            publish(new Debug(self.path().toString(), actorClass(),
                     "dropping Failed(" + failed.cause + ") from old child " + failed.child
                             + " (uid=" + child.uid() + " != " + failed.uid + ")"));
             currentMessage = null;
@@ -988,6 +1040,7 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
                 rethrowIfFatal(error);
                 publishError(error, "handleChildTerminated failed");
                 handleInvokeFailure(error);
+                if (error instanceof InterruptedException) Thread.currentThread().interrupt();
             }
         }
         if (stateChange instanceof ChildrenContainer.Recreation recreation) finishRecreate(recreation.cause());
@@ -1006,25 +1059,23 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         } catch (Throwable error) {
             rethrowIfFatal(error);
             publishError(error, error.getMessage());
+            if (error instanceof InterruptedException) Thread.currentThread().interrupt();
         } finally {
             try {
                 dispatcher.detach(this);
             } finally {
                 try {
                     try {
-                        try {
-                            parent.sendSystemMessage(new DeathWatchNotification(self, true, false));
-                        } finally {
-                            for (ActorRef watcher : watchedBy) {
-                                if (!watcher.equals(parent)) sendTerminated(watcher);
-                            }
-                        }
+                        parent.sendSystemMessage(new DeathWatchNotification(self, true, false));
                     } finally {
-                        unwatchWatchedActors();
-                        publishLifecycle("stopped");
+                        try {
+                            tellWatchersWeDied();
+                        } finally {
+                            unwatchWatchedActors();
+                        }
                     }
                 } finally {
-                    watchedBy = Set.of();
+                    publishLifecycle("stopped");
                     clearActorFields();
                     clearFieldsForTermination();
                 }
@@ -1040,27 +1091,42 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
 
     private void unwatchWatchedActors() {
         if (!watching.isEmpty()) {
-            try {
-                for (ActorRef watchee : watching.keySet()) {
-                    if (watchee instanceof InternalActorRef internalWatchee) {
-                        internalWatchee.sendSystemMessage(new Unwatch(watchee, self));
+            maintainAddressTerminatedSubscription(null, () -> {
+                try {
+                    for (ActorRef watchee : watching.keySet()) {
+                        if (watchee instanceof InternalActorRef internalWatchee) {
+                            internalWatchee.sendSystemMessage(new Unwatch(watchee, self));
+                        }
                     }
+                } finally {
+                    watching.clear();
+                    terminatedQueued.clear();
                 }
-            } finally {
-                watching.clear();
-                terminatedQueued.clear();
-            }
+            });
+        }
+    }
+
+    /**
+     * 安全地向事件流发布日志事件，忽略非致命异常。
+     *
+     * @param event 日志事件
+     */
+    protected final void publish(io.github.espen7.tapio.event.LogEvent event) {
+        try {
+            system.eventStream().publish(event);
+        } catch (Throwable error) {
+            rethrowIfFatal(error);
         }
     }
 
     private void publishLifecycle(String message) {
         if (system.debugLifecycle()) {
-            system.eventStream().publish(new Debug(self.path().toString(), actorClass(), message));
+            publish(new Debug(self.path().toString(), actorClass(), message));
         }
     }
 
     private void publishError(Throwable cause, String message) {
-        system.eventStream().publish(new Error(self.path().toString(), actorClass(), String.valueOf(message), cause));
+        publish(new Error(self.path().toString(), actorClass(), String.valueOf(message), cause));
     }
 
     private Class<?> actorClass() {
@@ -1216,7 +1282,8 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
      */
     @Override
     public void stop(ActorRef actor) {
-        if (!(actor instanceof RepointableActorRef repointable) || repointable.isStarted()) {
+        if (childrenRefs().getByRef(actor) != null
+                && (!(actor instanceof RepointableRef repointable) || repointable.isStarted())) {
             for (; ; ) {
                 ChildrenContainer current = childrenRefs();
                 if (current.getByRef(actor) == null || swapChildrenRefs(current, current.shallDie(actor))) break;
@@ -1253,8 +1320,10 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         if (!actor.equals(self)) {
             Optional<Object> previous = watching.get(actor);
             if (previous == null) {
-                internalActor.sendSystemMessage(new Watch(internalActor, self));
-                watching.put(actor, message);
+                maintainAddressTerminatedSubscription(actor, () -> {
+                    internalActor.sendSystemMessage(new Watch(internalActor, self));
+                    watching.put(actor, message);
+                });
             } else {
                 checkWatchingSame(actor, previous, message);
             }
@@ -1285,8 +1354,9 @@ public class ActorCell extends Dispatch implements AbstractActor.ActorContext,
         if (!(actor instanceof InternalActorRef internalActor)) {
             throw new IllegalArgumentException("ActorRef is not internal: " + actor);
         }
-        if (!actor.equals(self) && watching.remove(actor) != null) {
+        if (!actor.equals(self) && watching.containsKey(actor)) {
             internalActor.sendSystemMessage(new Unwatch(actor, self));
+            maintainAddressTerminatedSubscription(actor, () -> watching.remove(actor));
         }
         terminatedQueued.remove(actor);
         return actor;

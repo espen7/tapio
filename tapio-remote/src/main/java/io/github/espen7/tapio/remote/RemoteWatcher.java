@@ -244,6 +244,7 @@ public class RemoteWatcher extends AbstractLoggingActor implements RequiresMessa
 
     private void removeWatch(InternalActorRef watchee, InternalActorRef watcher) {
         if (!shouldWatch(watchee)) {
+            remoteProvider.warnIfUnsafeDeathwatchWithoutCluster(watchee, watcher, "Unwatch");
             return;
         }
         Set<InternalActorRef> watchers = watching.get(watchee);

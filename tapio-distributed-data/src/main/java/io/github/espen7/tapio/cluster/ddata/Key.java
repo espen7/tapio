@@ -47,7 +47,20 @@ public abstract class Key<T extends ReplicatedData> implements Serializable {
      * @param newId 新的键标识符
      * @return 新键实例
      */
-    public abstract Key<T> withId(String newId);
+    public Key<T> withId(String newId) {
+        return new UnspecificKey<>(newId);
+    }
+
+    /** 仅按 ID 匹配的通用键实现（用于默认 {@link #withId(String)}）。 */
+    public static final class UnspecificKey<T extends ReplicatedData> extends Key<T> {
+        @Serial
+        private static final long serialVersionUID = 1L;
+
+        /** 构造通用键。 */
+        public UnspecificKey(String id) {
+            super(id);
+        }
+    }
 
     @Override
     public final int hashCode() {

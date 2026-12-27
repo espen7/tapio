@@ -45,6 +45,11 @@ public final class VirtualThreadExecutorConfigurator extends ExecutorServiceConf
     }
 
     @Override
+    public int virtualThreadStartNumber() {
+        return virtualThreadStartNumber;
+    }
+
+    @Override
     public ExecutorServiceFactory createExecutorServiceFactory(String id, ThreadFactory threadFactory) {
         String prefix = threadFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.name() + "-" + id

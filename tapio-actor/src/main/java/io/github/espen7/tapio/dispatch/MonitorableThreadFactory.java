@@ -96,24 +96,32 @@ public final class MonitorableThreadFactory implements ThreadFactory, ForkJoinPo
         return thread;
     }
 
-    private static final class TapioManagedBlocker<T> extends AtomicReference<Optional<T>>
+    private static final Object UNSET = new Object();
+
+    private static final class TapioManagedBlocker<T> extends AtomicReference<Object>
             implements ForkJoinPool.ManagedBlocker {
         private final Supplier<T> thunk;
 
         private TapioManagedBlocker(Supplier<T> thunk) {
-            super(Optional.empty());
+            super(UNSET);
             this.thunk = thunk;
         }
 
         @Override
         public boolean block() {
-            set(Optional.ofNullable(thunk.get()));
+            set(thunk.get());
             return true;
         }
 
         @Override
         public boolean isReleasable() {
-            return get().isPresent();
+            return get() != UNSET;
+        }
+
+        @SuppressWarnings("unchecked")
+        private T value() {
+            Object current = get();
+            return current == UNSET ? null : (T) current;
         }
     }
 
@@ -130,7 +138,7 @@ public final class MonitorableThreadFactory implements ThreadFactory, ForkJoinPo
             } catch (InterruptedException error) {
                 ActorCell.throwUnchecked(error);
             }
-            return blocker.get().orElse(null);
+            return blocker.value();
         }
     }
 }

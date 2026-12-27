@@ -146,6 +146,9 @@ public final class RemoteSettings {
                 "retry-gate-closed-for must be >= 0");
         this.UsePassiveConnections = config.getBoolean("tapio.remote.classic.use-passive-connections");
         this.PassiveConnectionBufferSize = config.getInt("tapio.remote.classic.passive-connection-buffer-size");
+        if (this.PassiveConnectionBufferSize < 0) {
+            throw new IllegalArgumentException("passive-connection-buffer-size must be >= 0");
+        }
         this.BackoffPeriod = requirePositive(config.getDuration("tapio.remote.classic.backoff-interval"),
                 "backoff-interval must be > 0");
         String bufKey = "tapio.remote.classic.log-buffer-size-exceeding";

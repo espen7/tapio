@@ -96,4 +96,19 @@ public enum MemberStatus {
     public static MemberStatus removed() {
         return Removed;
     }
+
+    /** Java API：返回 {@link #PreparingForShutdown}。 */
+    public static MemberStatus preparingForShutdown() {
+        return PreparingForShutdown;
+    }
+
+    /** Java API：返回 {@link #ReadyForShutdown}。 */
+    public static MemberStatus readyForShutdown() {
+        return ReadyForShutdown;
+    }
+
+    /** 判断成员是否处于关停准备或已就绪状态。 */
+    public boolean isShuttingDown() {
+        return this == PreparingForShutdown || this == ReadyForShutdown;
+    }
 }

@@ -458,14 +458,14 @@ public final class ORSet<A> implements DeltaReplicatedData, ReplicatedDataSerial
         for (Map.Entry<UniqueAddress, Long> e : lhsDots.versions().entrySet()) {
             UniqueAddress n = e.getKey();
             long v = e.getValue();
-            if (rhsDots.versionAt(n) == v || rhsVvector.versionAt(n) < v) {
+            if ((rhsDots.contains(n) && rhsDots.versionAt(n) == v) || rhsVvector.versionAt(n) < v) {
                 surviving.merge(n, v, Math::max);
             }
         }
         for (Map.Entry<UniqueAddress, Long> e : rhsDots.versions().entrySet()) {
             UniqueAddress n = e.getKey();
             long v = e.getValue();
-            if (lhsDots.versionAt(n) == v || lhsVvector.versionAt(n) < v) {
+            if ((lhsDots.contains(n) && lhsDots.versionAt(n) == v) || lhsVvector.versionAt(n) < v) {
                 surviving.merge(n, v, Math::max);
             }
         }
@@ -588,7 +588,7 @@ public final class ORSet<A> implements DeltaReplicatedData, ReplicatedDataSerial
                 changed = true;
             }
         }
-        return new ORSet<>(changed ? updated : elementsMap, vvector.pruningCleanup(removedNode), delta);
+        return new ORSet<>(changed ? updated : elementsMap, vvector.pruningCleanup(removedNode), null);
     }
 
     @Override

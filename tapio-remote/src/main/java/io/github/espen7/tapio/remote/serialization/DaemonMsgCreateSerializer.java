@@ -140,6 +140,13 @@ public final class DaemonMsgCreateSerializer implements BaseSerializer {
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
         out.writeByteArray(2, serializeDeploy(props.deploy()));
         out.writeString(3, props.actorClass().getName());
+        Serialization ser = SerializationExtension.INSTANCE.get(system);
+        for (Object arg : props.args()) {
+            Serializer argSer = ser.findSerializerFor(arg);
+            out.writeByteArray(4, argSer.toBinary(arg));
+            String className = arg == null ? "" : arg.getClass().getName();
+            out.writeString(5, className);
+        }
         out.flush();
         return baos.toByteArray();
     }
@@ -148,6 +155,8 @@ public final class DaemonMsgCreateSerializer implements BaseSerializer {
     private Props deserializeProps(CodedInputStream in) throws IOException, NotSerializableException {
         Deploy deploy = Deploy.local;
         String clazzName = "";
+        java.util.List<byte[]> argBytesList = new java.util.ArrayList<>();
+        java.util.List<String> argClassNames = new java.util.ArrayList<>();
         int tag;
         while ((tag = in.readTag()) != 0) {
             switch (WireFormat.getTagFieldNumber(tag)) {
@@ -158,6 +167,8 @@ public final class DaemonMsgCreateSerializer implements BaseSerializer {
                     in.popLimit(limit);
                 }
                 case 3 -> clazzName = in.readString();
+                case 4 -> argBytesList.add(in.readByteArray());
+                case 5 -> argClassNames.add(in.readString());
                 default -> in.skipField(tag);
             }
         }
@@ -165,6 +176,18 @@ public final class DaemonMsgCreateSerializer implements BaseSerializer {
             Class<? extends io.github.espen7.tapio.actor.Actor> actorClass =
                     (Class<? extends io.github.espen7.tapio.actor.Actor>) system.dynamicAccess()
                             .getClassFor(clazzName, io.github.espen7.tapio.actor.Actor.class);
+            if (!argBytesList.isEmpty() && argBytesList.size() == argClassNames.size()) {
+                Serialization ser = SerializationExtension.INSTANCE.get(system);
+                Object[] args = new Object[argBytesList.size()];
+                for (int i = 0; i < argBytesList.size(); i++) {
+                    String argClassName = argClassNames.get(i);
+                    Class<?> argClass = argClassName.isEmpty()
+                            ? Object.class
+                            : system.dynamicAccess().getClassFor(argClassName, Object.class);
+                    args[i] = ser.deserialize(argBytesList.get(i), argClass);
+                }
+                return Props.create(actorClass, args).withDeploy(deploy);
+            }
             return Props.create(actorClass).withDeploy(deploy);
         } catch (ClassNotFoundException e) {
             NotSerializableException nse = new NotSerializableException("Cannot find Actor class [" + clazzName + "]");
@@ -177,16 +200,21 @@ public final class DaemonMsgCreateSerializer implements BaseSerializer {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         CodedOutputStream out = CodedOutputStream.newInstance(baos);
         out.writeString(1, deploy.path());
-        Serialization ser = SerializationExtension.INSTANCE.get(system);
-        Serializer scopeSer = ser.findSerializerFor(deploy.scope());
-        out.writeByteArray(4, scopeSer.toBinary(deploy.scope()));
-        out.writeInt32(6, scopeSer.identifier());
-        String scopeManifest = Serializers.manifestFor(scopeSer, deploy.scope());
-        if (scopeManifest != null && !scopeManifest.isEmpty()) {
-            out.writeString(7, scopeManifest);
+        if (deploy.scope() != NoScopeGiven.INSTANCE) {
+            Serialization ser = SerializationExtension.INSTANCE.get(system);
+            Serializer scopeSer = ser.findSerializerFor(deploy.scope());
+            out.writeByteArray(4, scopeSer.toBinary(deploy.scope()));
+            out.writeInt32(6, scopeSer.identifier());
+            String scopeManifest = Serializers.manifestFor(scopeSer, deploy.scope());
+            if (scopeManifest != null && !scopeManifest.isEmpty()) {
+                out.writeString(7, scopeManifest);
+            }
         }
         if (!Deploy.NoDispatcherGiven.equals(deploy.dispatcher())) {
             out.writeString(5, deploy.dispatcher());
+        }
+        if (!Deploy.NoMailboxGiven.equals(deploy.mailbox())) {
+            out.writeString(8, deploy.mailbox());
         }
         out.flush();
         return baos.toByteArray();
@@ -198,6 +226,7 @@ public final class DaemonMsgCreateSerializer implements BaseSerializer {
         int scopeSerId = -1;
         String scopeManifest = "";
         String dispatcher = Deploy.NoDispatcherGiven;
+        String mailbox = Deploy.NoMailboxGiven;
         int tag;
         while ((tag = in.readTag()) != 0) {
             switch (WireFormat.getTagFieldNumber(tag)) {
@@ -206,12 +235,13 @@ public final class DaemonMsgCreateSerializer implements BaseSerializer {
                 case 5 -> dispatcher = in.readString();
                 case 6 -> scopeSerId = in.readInt32();
                 case 7 -> scopeManifest = in.readString();
+                case 8 -> mailbox = in.readString();
                 default -> in.skipField(tag);
             }
         }
         Scope scope = scopeBytes != null && scopeSerId >= 0
                 ? (Scope) SerializationExtension.INSTANCE.get(system).deserialize(scopeBytes, scopeSerId, scopeManifest)
                 : NoScopeGiven.INSTANCE;
-        return new Deploy(path, scope, dispatcher, Deploy.NoMailboxGiven);
+        return new Deploy(path, scope, dispatcher, mailbox);
     }
 }

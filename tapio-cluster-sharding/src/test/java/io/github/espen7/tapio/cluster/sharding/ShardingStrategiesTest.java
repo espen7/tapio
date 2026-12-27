@@ -109,6 +109,7 @@ class ShardingStrategiesTest {
             assertEquals(dummyRegion, chosen);
 
             ExternalShardAllocationStrategy ext = ExternalShardAllocationStrategy.create(sys, "orders");
+            ext.start(sys);
             ExternalShardAllocation.get(sys).clientFor("orders")
                     .updateShardLocation("shard-1", c.selfAddress())
                     .toCompletableFuture().get(3, TimeUnit.SECONDS);

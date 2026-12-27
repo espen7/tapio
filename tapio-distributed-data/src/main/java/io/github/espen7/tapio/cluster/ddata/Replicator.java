@@ -232,8 +232,8 @@ public final class Replicator extends AbstractLoggingActor
 
         Optional<Object> request();
 
-        default Object getRequest() {
-            return request().orElse(null);
+        default Optional<Object> getRequest() {
+            return request();
         }
     }
 
@@ -460,6 +460,23 @@ public final class Replicator extends AbstractLoggingActor
         }
 
         @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            return obj instanceof DataDeleted other
+                    && key.equals(other.key)
+                    && request.equals(other.request);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(key, request);
+        }
+
+        @Override
         public String toString() {
             return "DataDeleted [" + key + "]";
         }
@@ -597,7 +614,7 @@ public final class Replicator extends AbstractLoggingActor
                 }
                 Map<UniqueAddress, PruningState> mergedPruning = new HashMap<>(other.pruning);
                 for (Map.Entry<UniqueAddress, PruningState> e : this.pruning.entrySet()) {
-                    mergedPruning.merge(e.getKey(), e.getValue(), PruningState::merge);
+                    mergedPruning.merge(e.getKey(), e.getValue(), (thatValue, thisValue) -> thisValue.merge(thatValue));
                 }
                 Map<UniqueAddress, PruningState> filteredMergedPruning = new HashMap<>();
                 if (!mergedPruning.isEmpty()) {
@@ -1360,6 +1377,9 @@ public final class Replicator extends AbstractLoggingActor
                 Internal.DataEnvelope existingEnv = localValue.get();
                 ReplicatedData existing = existingEnv.data();
                 ReplicatedData updated = u.applyModify(Optional.of(existing));
+                if (updated == Internal.DeletedData.INSTANCE) {
+                    throw new IllegalArgumentException("Update modify must not return DeletedData for key [" + key + "]");
+                }
                 if (updated instanceof DeltaReplicatedData drd && settings.deltaCrdtEnabled()) {
                     delta = drd.delta().isPresent()
                             ? existingEnv.cleanDelta(drd.delta().get())
@@ -1370,6 +1390,9 @@ public final class Replicator extends AbstractLoggingActor
                 }
             } else {
                 ReplicatedData updated = u.applyModify(Optional.empty());
+                if (updated == Internal.DeletedData.INSTANCE) {
+                    throw new IllegalArgumentException("Update modify must not return DeletedData for key [" + key + "]");
+                }
                 if (updated instanceof DeltaReplicatedData drd && settings.deltaCrdtEnabled()) {
                     delta = drd.delta().isPresent()
                             ? drd.delta().get()
@@ -1380,6 +1403,9 @@ public final class Replicator extends AbstractLoggingActor
                 }
             }
         } catch (Throwable t) {
+            if (!io.github.espen7.tapio.util.NonFatal.apply(t)) {
+                io.github.espen7.tapio.actor.ActorCell.throwUnchecked(t);
+            }
             log().debug("Received Update for key [{}], failed: {}", key, t.getMessage());
             replyTo.tell(new ModifyFailure<>(key, "Update failed: " + t.getMessage(), t, u.request()), getSelf());
             return;
@@ -1807,6 +1833,9 @@ public final class Replicator extends AbstractLoggingActor
                 }
             }
         } catch (Throwable t) {
+            if (!io.github.espen7.tapio.util.NonFatal.apply(t)) {
+                io.github.espen7.tapio.actor.ActorCell.throwUnchecked(t);
+            }
             log().warning("Couldn't process DeltaPropagation from [{}] due to {}", fromNode, t);
         }
     }

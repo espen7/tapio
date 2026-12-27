@@ -27,7 +27,7 @@ import java.lang.annotation.Target;
  * 不改变 Java 的访问控制。</p>
  */
 @Documented
-@Retention(RetentionPolicy.CLASS) // to be accessible by MiMa
+@Retention(RetentionPolicy.CLASS)
 @Target({
         ElementType.METHOD,
         ElementType.CONSTRUCTOR,

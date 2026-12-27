@@ -732,6 +732,7 @@ public final class Shard extends AbstractLoggingActorWithTimers
                 .match(ClusterEvent.MemberEvent.class, this::receiveMemberEvent)
                 .match(ShardCoordinator.Internal.HandOff.class, h -> shardId.equals(h.shard()),
                         h -> handOffWhileInitializing(getSender()))
+                .match(LeaseLost.class, this::receiveLeaseLost)
                 .match(ShardCoordinator.Internal.CoordinatorMessage.class, this::receiveCoordinatorMessage)
                 .matchAny(msg -> {
                     if (verboseDebug) {
@@ -803,6 +804,7 @@ public final class Shard extends AbstractLoggingActorWithTimers
                         rt -> loadingEntityIdsFailed())
                 .match(ShardCoordinator.Internal.HandOff.class, h -> shardId.equals(h.shard()),
                         h -> handOffWhileInitializing(getSender()))
+                .match(LeaseLost.class, this::receiveLeaseLost)
                 .match(ShardCoordinator.Internal.CoordinatorMessage.class, this::receiveCoordinatorMessage)
                 .match(ClusterEvent.MemberEvent.class, this::receiveMemberEvent)
                 .matchAny(msg -> {
@@ -955,6 +957,9 @@ public final class Shard extends AbstractLoggingActorWithTimers
         for (String entityId : starts) {
             EntityState stateBeforeStart = entities.entityState(entityId);
             getOrCreateEntity(entityId);
+            if (!rememberEntities) {
+                passivateEntities(passivationStrategy.entityTouched(entityId));
+            }
             sendMsgBuffer(entityId);
             if (stateBeforeStart instanceof RememberingStart rs) {
                 for (ActorRef ackTarget : rs.ackTo()) {
@@ -1046,6 +1051,9 @@ public final class Shard extends AbstractLoggingActorWithTimers
                 if (verboseDebug) {
                     log().debug("{}: Request to start entity [{}] (Already started)", typeName, entityId);
                 }
+                if (!rememberEntities) {
+                    passivateEntities(passivationStrategy.entityTouched(entityId));
+                }
                 ackTo.ifPresent(target -> target.tell(new ShardRegion.StartEntityAck(entityId, shardId), getSelf()));
             }
             case RememberingStart ignored -> entities.rememberingStart(entityId, ackTo);
@@ -1111,6 +1119,7 @@ public final class Shard extends AbstractLoggingActorWithTimers
             log().warning("{}: HandOff shard [{}] received during existing handOff", typeName, shardId);
             return;
         }
+        getTimers().cancelAll();
         log().debug("{}: HandOff shard [{}]", typeName, shardId);
         Set<ActorRef> activeEntities = entities.activeEntities();
         if (preparingForShutdown) {
@@ -1170,6 +1179,9 @@ public final class Shard extends AbstractLoggingActorWithTimers
                         getContext().become(awaitingHandOffStopper(primaryReplyTo, Set.copyOf(next)));
                     }
                 })
+                .match(ShardCoordinator.Internal.HandOff.class, h -> !shardId.equals(h.shard()),
+                        h -> log().warning("{}: Shard [{}] can not hand off for another Shard [{}]",
+                                typeName, shardId, h.shard()))
                 .match(LeaseLost.class, ll -> {
                     replyShardStopped(primaryReplyTo, additionalReplyTo);
                     receiveLeaseLost(ll);

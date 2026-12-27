@@ -17,6 +17,6 @@ import java.util.concurrent.ExecutorService;
 
 /** 创建 Dispatcher 使用的 ExecutorService。 */
 @FunctionalInterface
-interface ExecutorServiceFactory {
+public interface ExecutorServiceFactory {
     ExecutorService createExecutorService();
 }

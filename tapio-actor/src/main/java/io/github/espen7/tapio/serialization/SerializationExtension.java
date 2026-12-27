@@ -25,6 +25,8 @@ public final class SerializationExtension extends AbstractExtensionId<Serializat
 
     /** 单例实例。 */
     public static final SerializationExtension INSTANCE = new SerializationExtension();
+    /** INTERNAL API：供 {@code library-extensions} 通过 {@code DynamicAccess.getObjectFor} 读取的单例字段。 */
+    public static final SerializationExtension MODULE$ = INSTANCE;
 
     private SerializationExtension() {
     }

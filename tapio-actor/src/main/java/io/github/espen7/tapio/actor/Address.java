@@ -68,6 +68,48 @@ public record Address(String protocol, String system, String host, Integer port)
         return address.toString();
     }
 
+    private static final java.util.regex.Pattern INVALID_HOST_REGEX =
+            java.util.regex.Pattern.compile("_[^.]*$");
+
+    /**
+     * 判断此地址是否仅在本地有效。
+     *
+     * @return 未指定 host 时返回 {@code true}
+     */
+    public boolean hasLocalScope() {
+        return host == null;
+    }
+
+    /**
+     * 判断此地址是否具有全局作用域。
+     *
+     * @return 已指定 host 时返回 {@code true}
+     */
+    public boolean hasGlobalScope() {
+        return host != null;
+    }
+
+    /**
+     * INTERNAL API：检查 host 中是否包含不合法字符。
+     *
+     * @return 包含非法字符时返回 {@code true}
+     */
+    @io.github.espen7.tapio.annotation.InternalApi
+    public boolean hasInvalidHostCharacters() {
+        return host != null && INVALID_HOST_REGEX.matcher(host).find();
+    }
+
+    /**
+     * INTERNAL API：校验 host 字符合法性，非法时抛出 {@link IllegalArgumentException}。
+     */
+    @io.github.espen7.tapio.annotation.InternalApi
+    public void checkHostCharacters() {
+        if (hasInvalidHostCharacters()) {
+            throw new IllegalArgumentException(
+                    "Using invalid host characters '" + Optional.ofNullable(host) + "' in the Address is not allowed.");
+        }
+    }
+
     /**
      * 返回不含协议前缀的地址字符串（格式为 {@code system@host:port}）。
      *

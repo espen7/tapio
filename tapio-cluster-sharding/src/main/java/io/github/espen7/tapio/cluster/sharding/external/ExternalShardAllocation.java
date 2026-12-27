@@ -74,7 +74,8 @@ public final class ExternalShardAllocation implements Extension {
         SelfUniqueAddress selfUa = ddata.selfUniqueAddress();
         LWWRegisterKey<ShardLocations> key = keyFor(typeName);
         Duration timeout = system.settings().config()
-                .getDuration("tapio.cluster.sharding.updating-state-timeout");
+                .getDuration("tapio.cluster.sharding.external-shard-allocation-strategy.client-timeout");
+        Duration askTimeout = timeout.multipliedBy(2);
 
         return new ExternalShardAllocationClient() {
             @Override
@@ -87,15 +88,40 @@ public final class ExternalShardAllocation implements Extension {
                 var update = new Replicator.Update<>(
                         key,
                         LWWRegister.create(selfUa, ShardLocations.EMPTY),
-                        new Replicator.WriteMajority(timeout),
+                        Replicator.WriteLocal.INSTANCE,
                         Optional.empty(),
                         reg -> reg.withValue(selfUa, reg.value().withUpdated(locations)));
-                return Patterns.ask(replicator, update, timeout).thenCompose(resp -> {
+                return Patterns.ask(replicator, update, askTimeout).thenCompose(resp -> {
                     if (resp instanceof Replicator.UpdateSuccess<?>) {
                         return CompletableFuture.completedFuture(Done.getInstance());
                     }
+                    if (resp instanceof Replicator.UpdateTimeout<?>) {
+                        return CompletableFuture.failedFuture(new ClientTimeoutException(
+                                "Unable to update shard location after " + timeout));
+                    }
                     return CompletableFuture.failedFuture(
-                            new IllegalStateException("Failed to update shard locations: " + resp));
+                            new IllegalArgumentException("Unexpected response: " + resp));
+                });
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public CompletionStage<ShardLocations> getShardLocations() {
+                var get = new Replicator.Get<>(key, new Replicator.ReadMajority(timeout), Optional.empty());
+                return Patterns.ask(replicator, get, askTimeout).thenCompose(resp -> {
+                    if (resp instanceof Replicator.GetSuccess<?> gs) {
+                        LWWRegister<ShardLocations> reg = (LWWRegister<ShardLocations>) gs.dataValue();
+                        return CompletableFuture.completedFuture(reg.value());
+                    }
+                    if (resp instanceof Replicator.NotFound<?>) {
+                        return CompletableFuture.completedFuture(ShardLocations.EMPTY);
+                    }
+                    if (resp instanceof Replicator.GetFailure<?>) {
+                        return CompletableFuture.failedFuture(new ClientTimeoutException(
+                                "Unable to get shard locations after " + timeout));
+                    }
+                    return CompletableFuture.failedFuture(
+                            new IllegalArgumentException("Unexpected response: " + resp));
                 });
             }
         };

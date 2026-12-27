@@ -18,6 +18,7 @@ import io.github.espen7.tapio.actor.AbstractActor;
 import io.github.espen7.tapio.actor.ActorIdentity;
 import io.github.espen7.tapio.actor.ActorRef;
 import io.github.espen7.tapio.actor.Address;
+import io.github.espen7.tapio.actor.ExtendedActorSystem;
 import io.github.espen7.tapio.actor.Identify;
 import io.github.espen7.tapio.actor.Props;
 import io.github.espen7.tapio.actor.ActorSystem;
@@ -63,8 +64,8 @@ class RemotingIntegrationTest {
         ActorSystem nodeA = ActorSystem.create("nodeA", remoteConfig());
         ActorSystem nodeB = ActorSystem.create("nodeB", remoteConfig());
         try {
-            Address addrA = BoundAddressesExtension.INSTANCE.get(nodeA).boundAddresses().iterator().next();
-            Address addrB = BoundAddressesExtension.INSTANCE.get(nodeB).boundAddresses().iterator().next();
+            Address addrA = ((ExtendedActorSystem) nodeA).provider().getDefaultAddress();
+            Address addrB = ((ExtendedActorSystem) nodeB).provider().getDefaultAddress();
             assertNotNull(addrA.port());
             assertNotNull(addrB.port());
 

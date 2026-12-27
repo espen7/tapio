@@ -41,6 +41,6 @@ public class ClusterActorRefProvider extends RemoteActorRefProvider {
 
     @Override
     protected ActorRef createRemoteWatcher(ActorSystemImpl sys, FailureDetectorRegistry<Address> fdRegistry) {
-        return super.createRemoteWatcher(sys, fdRegistry);
+        return sys.systemActorOf(ClusterRemoteWatcher.props(fdRegistry, remoteSettings()), "remote-watcher");
     }
 }

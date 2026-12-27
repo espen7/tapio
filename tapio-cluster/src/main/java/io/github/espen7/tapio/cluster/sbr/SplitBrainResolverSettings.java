@@ -41,6 +41,7 @@ public final class SplitBrainResolverSettings {
             DOWN_ALL_NAME);
 
     private final Duration downingStableAfter;
+    private final Duration downAllWhenUnstable;
     private final String downingStrategy;
     private final Config sbrConfig;
 
@@ -49,6 +50,20 @@ public final class SplitBrainResolverSettings {
         this.downingStableAfter = sbrConfig.getDuration("stable-after");
         if (downingStableAfter.isNegative()) {
             throw new ConfigurationException("stable-after must be >= 0s");
+        }
+        if (sbrConfig.hasPath("down-all-when-unstable")) {
+            String raw = sbrConfig.getString("down-all-when-unstable").toLowerCase(Locale.ROOT);
+            if ("off".equals(raw) || "false".equals(raw)) {
+                this.downAllWhenUnstable = Duration.ZERO;
+            } else if ("on".equals(raw) || "true".equals(raw)) {
+                Duration threeQuarters = downingStableAfter.multipliedBy(3).dividedBy(4);
+                Duration min = Duration.ofSeconds(3);
+                this.downAllWhenUnstable = threeQuarters.compareTo(min) >= 0 ? threeQuarters : min;
+            } else {
+                this.downAllWhenUnstable = sbrConfig.getDuration("down-all-when-unstable");
+            }
+        } else {
+            this.downAllWhenUnstable = Duration.ZERO;
         }
         String strategy = sbrConfig.getString("active-strategy").toLowerCase(Locale.ROOT);
         if (!ALL_STRATEGY_NAMES.contains(strategy)) {
@@ -60,6 +75,10 @@ public final class SplitBrainResolverSettings {
 
     public Duration downingStableAfter() {
         return downingStableAfter;
+    }
+
+    public Duration downAllWhenUnstable() {
+        return downAllWhenUnstable;
     }
 
     public String downingStrategyName() {
@@ -88,7 +107,10 @@ public final class SplitBrainResolverSettings {
                     throw new ConfigurationException(
                             "SBR strategy [lease-majority] requires tapio.cluster.split-brain-resolver.lease-majority.lease-implementation");
                 }
-                yield new LeaseMajority(impl, c.getDuration("acquire-lease-delay-for-minority"), readRole(c));
+                String leaseName = c.hasPath("lease-name") ? c.getString("lease-name") : "";
+                Duration releaseAfter = c.hasPath("release-after") ? c.getDuration("release-after") : Duration.ofSeconds(40);
+                yield new LeaseMajority(
+                        impl, leaseName, c.getDuration("acquire-lease-delay-for-minority"), releaseAfter, readRole(c));
             }
             default -> throw new ConfigurationException("Unknown downing strategy [" + downingStrategy + "]");
         };

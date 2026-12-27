@@ -16,6 +16,7 @@ import com.typesafe.config.Config;
 import io.github.espen7.tapio.actor.ActorSystem;
 import io.github.espen7.tapio.actor.NoSerializationVerificationNeeded;
 import io.github.espen7.tapio.annotation.InternalApi;
+import io.github.espen7.tapio.cluster.Cluster;
 import io.github.espen7.tapio.cluster.singleton.ClusterSingletonManagerSettings;
 import io.github.espen7.tapio.coordination.lease.LeaseUsageSettings;
 
@@ -297,6 +298,16 @@ public final class ClusterShardingSettings implements NoSerializationVerificatio
 
     public boolean coordinatorSingletonOverrideRole() {
         return coordinatorSingletonOverrideRole;
+    }
+
+    @InternalApi
+    public boolean shouldHostShard(Cluster cluster) {
+        return role.map(r -> cluster.selfMember().roles().contains(r)).orElse(true);
+    }
+
+    @InternalApi
+    public boolean shouldHostCoordinator(Cluster cluster) {
+        return coordinatorSingletonRole().map(r -> cluster.selfMember().roles().contains(r)).orElse(true);
     }
 
     @InternalApi

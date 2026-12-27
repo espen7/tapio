@@ -40,6 +40,7 @@ import java.util.zip.GZIPOutputStream;
 @InternalApi
 public final class SerializationSupport {
     private static final int BUFFER_SIZE = 1024 * 4;
+    private static final int MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
 
     private SerializationSupport() {
     }
@@ -171,8 +172,14 @@ public final class SerializationSupport {
         try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(input));
              ByteArrayOutputStream out = new ByteArrayOutputStream(BUFFER_SIZE)) {
             byte[] buffer = new byte[BUFFER_SIZE];
+            int total = 0;
             int n;
             while ((n = in.read(buffer)) != -1) {
+                total += n;
+                if (total > MAX_DECOMPRESSED_BYTES) {
+                    throw new IOException("Decompressed payload exceeds maximum allowed size of "
+                            + MAX_DECOMPRESSED_BYTES + " bytes");
+                }
                 out.write(buffer, 0, n);
             }
             return out.toByteArray();

@@ -69,6 +69,14 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
     private static final String GET_CLUSTER_SHARDING_STATS_MANIFEST = "AW";
     private static final String CLUSTER_SHARDING_STATS_MANIFEST = "AX";
     private static final String GET_SHARD_REGION_STATE_MANIFEST = "AY";
+    private static final String GET_SHARD_STATS_MANIFEST = "AZ";
+    private static final String GRACEFUL_SHUTDOWN_REQ_MANIFEST = "BA";
+    private static final String REGION_STOPPED_MANIFEST = "BB";
+    private static final String STOP_SHARDS_MANIFEST = "BC";
+    private static final String GET_CURRENT_SHARD_STATE_MANIFEST = "BD";
+    private static final String CURRENT_SHARD_STATE_MANIFEST = "BE";
+    private static final String SHARD_STATE_MANIFEST = "BF";
+    private static final String CURRENT_SHARD_REGION_STATE_MANIFEST = "BG";
 
     private static final byte[] EMPTY_BYTES = new byte[0];
 
@@ -118,6 +126,14 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
             case ShardRegion.GetClusterShardingStats ignored -> GET_CLUSTER_SHARDING_STATS_MANIFEST;
             case ShardRegion.ClusterShardingStats ignored -> CLUSTER_SHARDING_STATS_MANIFEST;
             case ShardRegion.GetShardRegionState ignored -> GET_SHARD_REGION_STATE_MANIFEST;
+            case Shard.GetShardStats ignored -> GET_SHARD_STATS_MANIFEST;
+            case ShardCoordinator.Internal.GracefulShutdownReq ignored -> GRACEFUL_SHUTDOWN_REQ_MANIFEST;
+            case ShardCoordinator.Internal.RegionStopped ignored -> REGION_STOPPED_MANIFEST;
+            case ShardCoordinator.Internal.StopShards ignored -> STOP_SHARDS_MANIFEST;
+            case Shard.GetCurrentShardState ignored -> GET_CURRENT_SHARD_STATE_MANIFEST;
+            case Shard.CurrentShardState ignored -> CURRENT_SHARD_STATE_MANIFEST;
+            case ShardRegion.ShardState ignored -> SHARD_STATE_MANIFEST;
+            case ShardRegion.CurrentShardRegionState ignored -> CURRENT_SHARD_REGION_STATE_MANIFEST;
             default -> throw new IllegalArgumentException("Unsupported sharding message: " + o.getClass().getName());
         };
     }
@@ -151,6 +167,14 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
                 case ShardRegion.GetClusterShardingStats g -> encodeGetClusterShardingStats(g);
                 case ShardRegion.ClusterShardingStats c -> encodeClusterShardingStats(c);
                 case ShardRegion.GetShardRegionState ignored -> EMPTY_BYTES;
+                case Shard.GetShardStats ignored -> EMPTY_BYTES;
+                case ShardCoordinator.Internal.GracefulShutdownReq req -> encodeActorRef(req.shardRegion());
+                case ShardCoordinator.Internal.RegionStopped rs -> encodeActorRef(rs.shardRegion());
+                case ShardCoordinator.Internal.StopShards ss -> encodeStringSet(ss.shards());
+                case Shard.GetCurrentShardState ignored -> EMPTY_BYTES;
+                case Shard.CurrentShardState st -> encodeShardIdAndEntities(st.shardId(), st.entityIds());
+                case ShardRegion.ShardState st -> encodeShardIdAndEntities(st.shardId(), st.entityIds());
+                case ShardRegion.CurrentShardRegionState st -> encodeCurrentShardRegionState(st);
                 default -> throw new IllegalArgumentException(
                         "Unsupported sharding message: " + o.getClass().getName());
             };
@@ -190,6 +214,15 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
                 case GET_CLUSTER_SHARDING_STATS_MANIFEST -> decodeGetClusterShardingStats(in);
                 case CLUSTER_SHARDING_STATS_MANIFEST -> decodeClusterShardingStats(in);
                 case GET_SHARD_REGION_STATE_MANIFEST -> ShardRegion.GetShardRegionState.INSTANCE;
+                case GET_SHARD_STATS_MANIFEST -> Shard.GetShardStats.INSTANCE;
+                case GRACEFUL_SHUTDOWN_REQ_MANIFEST ->
+                        new ShardCoordinator.Internal.GracefulShutdownReq(decodeActorRef(in));
+                case REGION_STOPPED_MANIFEST -> new ShardCoordinator.Internal.RegionStopped(decodeActorRef(in));
+                case STOP_SHARDS_MANIFEST -> new ShardCoordinator.Internal.StopShards(decodeStringSet(in));
+                case GET_CURRENT_SHARD_STATE_MANIFEST -> Shard.GetCurrentShardState.INSTANCE;
+                case CURRENT_SHARD_STATE_MANIFEST -> decodeCurrentShardState(in);
+                case SHARD_STATE_MANIFEST -> decodeShardState(in);
+                case CURRENT_SHARD_REGION_STATE_MANIFEST -> decodeCurrentShardRegionState(in);
                 default -> throw new NotSerializableException("Unknown sharding manifest: " + manifest);
             };
         } catch (IOException e) {
@@ -597,5 +630,95 @@ public class ClusterShardingMessageSerializer extends SerializerWithStringManife
             }
         }
         return new ShardRegion.ClusterShardingStats(regions);
+    }
+
+    private byte[] encodeStringSet(Set<String> values) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        for (String v : values) {
+            out.writeString(1, v);
+        }
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    private Set<String> decodeStringSet(CodedInputStream in) throws IOException {
+        Set<String> values = new HashSet<>();
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            if ((tag >>> 3) == 1) {
+                values.add(in.readString());
+            } else {
+                in.skipField(tag);
+            }
+        }
+        return Set.copyOf(values);
+    }
+
+    private byte[] encodeShardIdAndEntities(String shardId, Set<String> entityIds) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        out.writeString(1, shardId);
+        for (String entityId : entityIds) {
+            out.writeString(2, entityId);
+        }
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    private Shard.CurrentShardState decodeCurrentShardState(CodedInputStream in) throws IOException {
+        String shardId = "";
+        Set<String> entityIds = new HashSet<>();
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> shardId = in.readString();
+                case 2 -> entityIds.add(in.readString());
+                default -> in.skipField(tag);
+            }
+        }
+        return new Shard.CurrentShardState(shardId, entityIds);
+    }
+
+    private ShardRegion.ShardState decodeShardState(CodedInputStream in) throws IOException {
+        String shardId = "";
+        Set<String> entityIds = new HashSet<>();
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> shardId = in.readString();
+                case 2 -> entityIds.add(in.readString());
+                default -> in.skipField(tag);
+            }
+        }
+        return new ShardRegion.ShardState(shardId, entityIds);
+    }
+
+    private byte[] encodeCurrentShardRegionState(ShardRegion.CurrentShardRegionState state) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        CodedOutputStream out = CodedOutputStream.newInstance(baos);
+        for (ShardRegion.ShardState s : state.shards()) {
+            out.writeByteArray(1, encodeShardIdAndEntities(s.shardId(), s.entityIds()));
+        }
+        for (String f : state.failed()) {
+            out.writeString(2, f);
+        }
+        out.flush();
+        return baos.toByteArray();
+    }
+
+    private ShardRegion.CurrentShardRegionState decodeCurrentShardRegionState(CodedInputStream in)
+            throws IOException {
+        Set<ShardRegion.ShardState> shards = new HashSet<>();
+        Set<String> failed = new HashSet<>();
+        while (!in.isAtEnd()) {
+            int tag = in.readTag();
+            switch (tag >>> 3) {
+                case 1 -> shards.add(decodeShardState(CodedInputStream.newInstance(in.readByteArray())));
+                case 2 -> failed.add(in.readString());
+                default -> in.skipField(tag);
+            }
+        }
+        return new ShardRegion.CurrentShardRegionState(Set.copyOf(shards), Set.copyOf(failed));
     }
 }

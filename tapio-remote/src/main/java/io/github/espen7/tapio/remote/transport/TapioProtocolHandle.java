@@ -67,6 +67,15 @@ public final class TapioProtocolHandle extends AbstractTransportAdapterHandle {
     }
 
     /**
+     * 返回关联的 {@link ProtocolStateActor} 引用。
+     *
+     * @return 协议状态机 ActorRef
+     */
+    public ActorRef stateActor() {
+        return stateActor;
+    }
+
+    /**
      * 返回是否已有业务消息经此句柄派发至本地节点。
      *
      * @return 共享原子标志

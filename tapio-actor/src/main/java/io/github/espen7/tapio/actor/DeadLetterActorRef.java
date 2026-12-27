@@ -24,8 +24,8 @@ import io.github.espen7.tapio.event.EventStream;
  * 普通消息先包装，再发布。带有 {@link DeadLetterSuppression} 标记的消息通过
  * {@link SuppressedDeadLetter} 发布。
  */
-public final class DeadLetterActorRef extends EmptyLocalActorRef {
-    DeadLetterActorRef(ActorRefProvider provider, ActorPath path, EventStream eventStream) {
+public class DeadLetterActorRef extends EmptyLocalActorRef {
+    protected DeadLetterActorRef(ActorRefProvider provider, ActorPath path, EventStream eventStream) {
         super(provider, path, eventStream);
     }
 

@@ -76,6 +76,11 @@ public final class ThreadPoolExecutorConfigurator extends ExecutorServiceConfigu
     }
 
     @Override
+    public int virtualThreadStartNumber() {
+        return virtualThreadStartNumber;
+    }
+
+    @Override
     public ExecutorServiceFactory createExecutorServiceFactory(String id, ThreadFactory threadFactory) {
         if (!isVirtualized) {
             return createExecutorServiceFactory(threadPoolConfig, id, threadFactory);
@@ -86,7 +91,7 @@ public final class ThreadPoolExecutorConfigurator extends ExecutorServiceConfigu
         ThreadFactory carrierFactory = namedFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.withName(monitorable.name() + "-CarrierThread")
                 : namedFactory;
-        ExecutorServiceFactory poolFactory = createExecutorServiceFactory(threadPoolConfig, id, carrierFactory);
+        ExecutorServiceFactory poolFactory = createExecutorServiceFactory(threadPoolConfig, carrierFactory);
         String prefix = namedFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.name()
                 : id;
@@ -99,6 +104,11 @@ public final class ThreadPoolExecutorConfigurator extends ExecutorServiceConfigu
         ThreadFactory namedFactory = threadFactory instanceof MonitorableThreadFactory monitorable
                 ? monitorable.withName(monitorable.name() + "-" + id)
                 : threadFactory;
+        return createExecutorServiceFactory(config, namedFactory);
+    }
+
+    private static ExecutorServiceFactory createExecutorServiceFactory(ThreadPoolConfig config,
+                                                                       ThreadFactory namedFactory) {
         return () -> {
             ThreadPoolExecutor pool = new ThreadPoolExecutorWithMetrics(config.corePoolSize(),
                     config.maxPoolSize(), config.threadTimeout().toNanos(),

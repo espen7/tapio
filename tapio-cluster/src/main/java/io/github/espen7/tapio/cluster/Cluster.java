@@ -85,12 +85,16 @@ public final class Cluster implements Extension {
     private final UniqueAddress selfUniqueAddress;
     private final ClusterReadView readView;
     private final FailureDetectorRegistry<Address> failureDetector;
-    private final DowningProvider downingProvider;
+    private volatile DowningProvider downingProvider;
     private final ActorRef clusterDaemons;
     private final ActorRef clusterCore;
     private final AtomicBoolean terminating = new AtomicBoolean(false);
 
     private Cluster(ExtendedActorSystem system) {
+        if (!(system.provider() instanceof ClusterActorRefProvider)) {
+            throw new ConfigurationException(
+                    "Cluster extension requires ClusterActorRefProvider (set tapio.actor.provider = cluster)");
+        }
         this.system = system;
         this.settings = new ClusterSettings(system.settings().config(), system.settings().name());
         Address defaultAddr = system.provider().getDefaultAddress();
@@ -109,15 +113,6 @@ public final class Cluster implements Extension {
                         "Cannot instantiate FailureDetector [" + settings.FailureDetectorImplementationClass + "]", t);
             }
         });
-        try {
-            this.downingProvider = system.dynamicAccess().createInstanceFor(
-                    settings.DowningProviderClassName,
-                    DowningProvider.class,
-                    List.of(Map.entry(ActorSystem.class, system)));
-        } catch (Throwable t) {
-            throw new ConfigurationException(
-                    "Cannot instantiate DowningProvider [" + settings.DowningProviderClassName + "]", t);
-        }
 
         JoinConfigCompatChecker joinConfigCompatChecker = JoinConfigCompatChecker.load(system, settings);
         String dispatcher = (settings.UseDispatcher == null || settings.UseDispatcher.isEmpty())
@@ -140,7 +135,7 @@ public final class Cluster implements Extension {
         } catch (ExecutionException | TimeoutException e) {
             throw new IllegalStateException("Failed to initialize ClusterCoreDaemon", e);
         }
-        system.registerOnTermination(() -> terminating.set(true));
+        system.registerOnTermination(this::shutdown);
     }
 
     /** 返回集群配置。 */
@@ -148,9 +143,26 @@ public final class Cluster implements Extension {
         return settings;
     }
 
-    /** 返回当前使用的 {@link DowningProvider}。 */
+    /** 返回当前使用的 {@link DowningProvider}（延迟初始化）。 */
     public DowningProvider downingProvider() {
-        return downingProvider;
+        DowningProvider current = this.downingProvider;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            if (this.downingProvider == null) {
+                try {
+                    this.downingProvider = system.dynamicAccess().createInstanceFor(
+                            settings.DowningProviderClassName,
+                            DowningProvider.class,
+                            List.of(Map.entry(ActorSystem.class, system)));
+                } catch (Throwable t) {
+                    throw new ConfigurationException(
+                            "Cannot instantiate DowningProvider [" + settings.DowningProviderClassName + "]", t);
+                }
+            }
+            return this.downingProvider;
+        }
     }
 
     /** 返回本节点唯一地址。 */
@@ -261,7 +273,14 @@ public final class Cluster implements Extension {
     }
 
     private Address fillLocal(Address address) {
-        return (address.host() == null || address.port() == null) ? selfAddress() : address;
+        if (address.host() == null || address.port() == null) {
+            if (selfAddress().system().equals(address.system())) {
+                return selfAddress();
+            }
+            throw new IllegalArgumentException(
+                    "Expected local address for system [" + selfAddress().system() + "] but got [" + address + "]");
+        }
+        return address;
     }
 
     /**
@@ -324,7 +343,11 @@ public final class Cluster implements Extension {
      * @param callback 回调逻辑
      */
     public void registerOnMemberRemoved(Runnable callback) {
-        clusterDaemons.tell(new InternalClusterAction.AddOnMemberRemovedListener(callback), ActorRef.noSender);
+        if (terminating.get()) {
+            callback.run();
+        } else {
+            clusterDaemons.tell(new InternalClusterAction.AddOnMemberRemovedListener(callback), ActorRef.noSender);
+        }
     }
 
     /**
@@ -332,7 +355,8 @@ public final class Cluster implements Extension {
      */
     public void shutdown() {
         if (terminating.compareAndSet(false, true)) {
-            clusterDaemons.tell(PoisonPill.getInstance(), ActorRef.noSender);
+            readView.close();
+            system.stop(clusterDaemons);
         }
     }
 }

@@ -48,6 +48,9 @@ public abstract class SupervisorStrategy {
         }
 
         public LogEvent.Level logLevel() {
+            if (this == Escalate) {
+                throw new IllegalStateException("Escalate is not logged");
+            }
             return logLevel;
         }
     }
@@ -188,11 +191,14 @@ public abstract class SupervisorStrategy {
         String message = String.valueOf(messageCause.getMessage());
         try {
             if (decision.logLevel() == LogEvent.Level.WARNING) {
-                context.system().eventStream().publish(new Warning(child.path().toString(), getClass(), message, cause));
+                context.system().eventStream().publish(new Warning(child.path().toString(), getClass(), message));
             } else {
                 context.system().eventStream().publish(new Error(child.path().toString(), getClass(), message, cause));
             }
-        } catch (RuntimeException ignored) {
+        } catch (Throwable error) {
+            if (!io.github.espen7.tapio.util.NonFatal.apply(error)) {
+                throw error;
+            }
         }
     }
 
@@ -202,9 +208,9 @@ public abstract class SupervisorStrategy {
      * @param child 要恢复的 child
      * @param cause 引发恢复的失败原因
      */
-    protected final void resumeChild(ActorRef child, Throwable cause) {
+    public final void resumeChild(ActorRef child, Throwable cause) {
         if (child instanceof InternalActorRef internalChild) {
-            internalChild.sendSystemMessage(new Resume(cause));
+            internalChild.resume(cause);
         }
     }
 
@@ -215,10 +221,10 @@ public abstract class SupervisorStrategy {
      * @param cause 引发重建的失败原因
      * @param suspendFirst 是否先发送 Suspend
      */
-    protected final void restartChild(ActorRef child, Throwable cause, boolean suspendFirst) {
+    public final void restartChild(ActorRef child, Throwable cause, boolean suspendFirst) {
         if (child instanceof InternalActorRef internalChild) {
-            if (suspendFirst) internalChild.sendSystemMessage(new Suspend());
-            internalChild.sendSystemMessage(new Recreate(cause));
+            if (suspendFirst) internalChild.suspend();
+            internalChild.restart(cause);
         }
     }
 

@@ -182,6 +182,21 @@ public class ActorSystemImpl extends ExtendedActorSystem {
             boolean terminateSystem = confForReason.getBoolean(ConfigKeys.COORDINATED_SHUTDOWN_TERMINATE_ACTOR_SYSTEM_KEY);
             boolean exitJvm = confForReason.getBoolean(ConfigKeys.COORDINATED_SHUTDOWN_EXIT_JVM_KEY);
             int exitCode = confForReason.getInt(ConfigKeys.COORDINATED_SHUTDOWN_EXIT_CODE_KEY);
+            if (exitJvm && terminateSystem) {
+                java.time.Duration timeout = coordinatedShutdown.timeout(CoordinatedShutdown.PhaseActorSystemTerminate);
+                Thread watchdog = new Thread(() -> {
+                    boolean timedOut = false;
+                    try {
+                        whenTerminated.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+                    } catch (Throwable ignored) {
+                        timedOut = true;
+                    }
+                    if (timedOut && !coordinatedShutdown.isRunningJvmHook()) {
+                        System.exit(exitCode);
+                    }
+                }, "CoordinatedShutdown-exit");
+                watchdog.start();
+            }
             if (terminateSystem) {
                 finalTerminate();
                 return whenTerminated.thenApply(ignored -> {
@@ -632,6 +647,11 @@ public class ActorSystemImpl extends ExtendedActorSystem {
                 next.whenCompleteAsync((terminated, error) -> {
                     try {
                         code.run();
+                    } catch (Throwable t) {
+                        if (!NonFatal.apply(t)) {
+                            throw t;
+                        }
+                        dispatcher.reportFailure(t);
                     } finally {
                         if (error != null) current.completeExceptionally(error);
                         else current.complete(terminated);

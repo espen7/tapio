@@ -14,7 +14,7 @@ package io.github.espen7.tapio.cluster.sbr;
 
 import io.github.espen7.tapio.actor.ActorSystem;
 import io.github.espen7.tapio.actor.Props;
-import io.github.espen7.tapio.cluster.ClusterSettings;
+import io.github.espen7.tapio.cluster.Cluster;
 import io.github.espen7.tapio.cluster.DowningProvider;
 
 import java.time.Duration;
@@ -23,8 +23,8 @@ import java.util.Optional;
 /**
  * 脑裂解决器（Split Brain Resolver）的 {@link DowningProvider} 实现。
  */
-public class SplitBrainResolverProvider extends DowningProvider {
-    private final ClusterSettings settings;
+public final class SplitBrainResolverProvider extends DowningProvider {
+    private final SplitBrainResolverSettings settings;
 
     /**
      * 构造 SBR DowningProvider。
@@ -33,15 +33,13 @@ public class SplitBrainResolverProvider extends DowningProvider {
      */
     public SplitBrainResolverProvider(ActorSystem system) {
         super(system);
-        this.settings = new ClusterSettings(system.settings().config(), system.settings().name());
+        this.settings = new SplitBrainResolverSettings(system.settings().config());
     }
 
     @Override
     public Duration downRemovalMargin() {
-        if (!settings.DownRemovalMargin.isZero()) {
-            return settings.DownRemovalMargin;
-        }
-        return settings.config.getDuration("tapio.cluster.split-brain-resolver.stable-after");
+        Duration drm = Cluster.get(system).settings().DownRemovalMargin;
+        return !drm.isZero() ? drm : settings.downingStableAfter();
     }
 
     @Override

@@ -43,7 +43,9 @@ public final class CoordinatedShutdownLeave extends AbstractActor {
 
     @Override
     public void postStop() throws Exception {
-        cluster.unsubscribe(getSelf());
+        if (!cluster.isTerminated()) {
+            cluster.unsubscribe(getSelf());
+        }
         if (pendingReplyTo != null) {
             pendingReplyTo.tell(Done.done(), getSelf());
             pendingReplyTo = null;

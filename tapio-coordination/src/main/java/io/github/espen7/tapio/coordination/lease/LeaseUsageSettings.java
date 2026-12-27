@@ -28,6 +28,14 @@ public final class LeaseUsageSettings {
         this(leaseImplementation, leaseRetryInterval, "");
     }
 
+    /**
+     * INTERNAL API：创建带显式租约名称的租约使用配置。
+     *
+     * @param leaseImplementation 租约实现配置路径
+     * @param leaseRetryInterval 获取租约失败后的重试间隔
+     * @param leaseName 自定义租约名称
+     */
+    @io.github.espen7.tapio.annotation.InternalApi
     public LeaseUsageSettings(String leaseImplementation, Duration leaseRetryInterval, String leaseName) {
         this.leaseImplementation = Objects.requireNonNull(leaseImplementation, "leaseImplementation");
         this.leaseRetryInterval = Objects.requireNonNull(leaseRetryInterval, "leaseRetryInterval");

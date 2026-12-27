@@ -121,6 +121,11 @@ public final class ConfigKeys {
     public static final String ACTOR_INTERNAL_DISPATCHER = "tapio.actor.internal-dispatcher";
 
     /**
+     * 默认阻塞 IO Dispatcher 的配置路径。
+     */
+    public static final String ACTOR_DEFAULT_BLOCKING_IO_DISPATCHER = "tapio.actor.default-blocking-io-dispatcher";
+
+    /**
      * 默认 Mailbox 的配置路径。
      */
     public static final String ACTOR_DEFAULT_MAILBOX = "tapio.actor.default-mailbox";
@@ -164,6 +169,11 @@ public final class ConfigKeys {
      * 未捕获致命错误时是否退出 JVM 的配置键。
      */
     public static final String JVM_EXIT_ON_FATAL_ERROR = "tapio.jvm-exit-on-fatal-error";
+
+    /**
+     * 是否允许注册 JVM shutdown hook 的配置键。
+     */
+    public static final String JVM_SHUTDOWN_HOOKS = "tapio.jvm-shutdown-hooks";
 
     /**
      * 库级扩展列表配置键。
