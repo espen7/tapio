@@ -29,7 +29,11 @@ Tapio 是一个基于 Java 25 的轻量级 Classic Actor 平台。本目录提�
 | Cluster Sharding | `tapio-cluster-sharding` | 计划中 |
 | Coordination（Lease SPI）与 Service Discovery | `tapio-coordination`、`tapio-discovery` | 计划中 |
 
+## 源码阅读指南（兼 Apache Pekko Classic 导读）
+
+- [Tapio 源码阅读指南（14 篇博客系列总目录）](source-guide/README.md)：基于 Java 25 源码，从 `ActorSystem.create` 一路读到 `Cluster Sharding`，每篇均附 Mermaid 状态/流程图、核心源码骨架解读与 Apache Pekko 上游（基线 `77c49de966`）对照表。
+
 ## 维护者参考
 
-- [Actor 源码移植记录](../actor-porting.md)：记录与 Apache Pekko 基线（commit `2119e6719a5f2e98878ec4bab3faea247c8a64bb`）的源码映射、Java 适配说明与测试对账状态。该文档面向贡献者与维护者，而非应用使用手册。
+- [Actor 源码移植记录](../actor-porting.md)：记录与 Apache Pekko 基线（commit `77c49de966`）的源码映射、Java 适配说明与测试对账状态。该文档面向贡献者与维护者，而非应用使用手册。
 - 仓库总览见 [中文 README](../../README.zh-CN.md) 与 [English README](../../README.md)。

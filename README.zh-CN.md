@@ -114,6 +114,7 @@ public final class EchoActor extends AbstractActor {
 
 - [中文文档目录](docs/zh-CN/README.md) · [Documentation Index (English)](docs/en/README.md)
 - [`tapio-actor` 快速开始](docs/zh-CN/getting-started.md) · [Getting Started with `tapio-actor`](docs/en/getting-started.md)
+- [Tapio 源码阅读指南（14 篇博客系列 · 兼 Pekko Classic 导读）](docs/zh-CN/source-guide/README.md)
 - [Actor 源码移植记录](docs/actor-porting.md)（维护者参考，记录与 Apache Pekko 基线的源码对照关系）
 
 ## 架构
