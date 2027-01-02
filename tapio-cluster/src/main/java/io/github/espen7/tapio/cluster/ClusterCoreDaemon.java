@@ -620,16 +620,39 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
         membershipState = membershipState.copy(gossip).seen();
         log().info("Welcome from [{}]", from.address());
         publishMembershipState();
+        detectPrepareForShutdown();
         if (!from.equals(selfUniqueAddress)) {
             gossipTo(from, getSender());
         }
         becomeInitialized();
     }
 
-    private void startPrepareForShutdown() {
-        if (preparingForShutdown) {
-            return;
+    private boolean isSelfTerminatingInGossip() {
+        return latestGossip().hasMember(selfUniqueAddress)
+                && MembershipState.REMOVE_UNREACHABLE_WITH_MEMBER_STATUS.contains(
+                        latestGossip().member(selfUniqueAddress).status());
+    }
+
+    private void detectPrepareForShutdown() {
+        boolean selfTerminating = isSelfTerminatingInGossip();
+        if (!preparingForShutdown) {
+            boolean anyPreparing = latestGossip().members().stream()
+                    .anyMatch(m -> MembershipState.PREPARE_FOR_SHUTDOWN_STATES.contains(m.status()));
+            if (anyPreparing) {
+                log().debug("Detected full cluster shutdown");
+                if (selfTerminating) {
+                    preparingForShutdown = true;
+                } else {
+                    startPrepareForShutdown();
+                }
+            }
+        } else if (!selfTerminating && latestGossip().members().stream()
+                .anyMatch(m -> MembershipState.ALLOWED_TO_PREPARE_TO_SHUTDOWN.contains(m.status()))) {
+            startPrepareForShutdown();
         }
+    }
+
+    private void startPrepareForShutdown() {
         preparingForShutdown = true;
         Set<Member> changedMembers = new HashSet<>();
         for (Member m : latestGossip().members()) {
@@ -637,12 +660,14 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
                 changedMembers.add(m.copy(MemberStatus.PreparingForShutdown));
             }
         }
-        updateLatestGossip(latestGossip().update(changedMembers));
-        for (Member m : changedMembers) {
-            log().info("Preparing for shutdown [{}] as [{}]", m.address(), MemberStatus.PreparingForShutdown);
+        if (!changedMembers.isEmpty()) {
+            updateLatestGossip(latestGossip().update(changedMembers));
+            for (Member m : changedMembers) {
+                log().info("Preparing for shutdown [{}] as [{}]", m.address(), MemberStatus.PreparingForShutdown);
+            }
+            publishMembershipState();
+            gossip();
         }
-        publishMembershipState();
-        gossip();
     }
 
     private void leaving(Address address) {
@@ -822,9 +847,15 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
 
         switch (comparison) {
             case Same -> {
-                talkback = !exitingTasksInProgress && !remoteGossip.seenByNode(selfUniqueAddress);
-                winningGossip = remoteGossip.mergeSeen(localGossip);
-                gossipType = ReceiveGossipType.Same;
+                if (sameGossipState(remoteGossip, localGossip)) {
+                    talkback = !exitingTasksInProgress && !remoteGossip.seenByNode(selfUniqueAddress);
+                    winningGossip = remoteGossip.mergeSeen(localGossip);
+                    gossipType = ReceiveGossipType.Same;
+                } else {
+                    winningGossip = mergeConflictingGossips(remoteGossip, localGossip);
+                    talkback = true;
+                    gossipType = ReceiveGossipType.Merge;
+                }
             }
             case Before -> {
                 winningGossip = localGossip;
@@ -837,21 +868,7 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
                 gossipType = ReceiveGossipType.Newer;
             }
             case Concurrent -> {
-                Gossip prunedLocal = localGossip;
-                for (Member m : localGossip.members()) {
-                    if (MembershipState.REMOVE_UNREACHABLE_WITH_MEMBER_STATUS.contains(m.status())
-                            && !remoteGossip.hasMember(m.uniqueAddress())) {
-                        prunedLocal = prunedLocal.prune(Gossip.vclockName(m.uniqueAddress()));
-                    }
-                }
-                Gossip prunedRemote = remoteGossip;
-                for (Member m : remoteGossip.members()) {
-                    if (MembershipState.REMOVE_UNREACHABLE_WITH_MEMBER_STATUS.contains(m.status())
-                            && !localGossip.hasMember(m.uniqueAddress())) {
-                        prunedRemote = prunedRemote.prune(Gossip.vclockName(m.uniqueAddress()));
-                    }
-                }
-                winningGossip = prunedRemote.merge(prunedLocal);
+                winningGossip = mergeConflictingGossips(remoteGossip, localGossip);
                 talkback = true;
                 gossipType = ReceiveGossipType.Merge;
             }
@@ -892,6 +909,8 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
             }
             coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason.INSTANCE, Optional.empty());
         }
+
+        detectPrepareForShutdown();
 
         if (selfStatus == MemberStatus.Down
                 && localGossip.member(selfUniqueAddress).status() != MemberStatus.Down) {
@@ -995,15 +1014,78 @@ public final class ClusterCoreDaemon extends AbstractLoggingActor
         shutdownSelfWhenDown();
     }
 
-    private void checkForPrepareForShutdown() {
-        if (MembershipState.ALLOWED_TO_PREPARE_TO_SHUTDOWN.contains(latestGossip().member(selfUniqueAddress).status())) {
-            for (Member m : latestGossip().members()) {
-                if (MembershipState.PREPARE_FOR_SHUTDOWN_STATES.contains(m.status())) {
-                    log().debug("Detected full cluster shutdown");
-                    getSelf().tell(ClusterUserAction.PrepareForShutdown.INSTANCE, getSelf());
-                    break;
-                }
+    private Gossip mergeConflictingGossips(Gossip remoteGossip, Gossip localGossip) {
+        Gossip prunedLocal = localGossip;
+        for (Member m : localGossip.members()) {
+            if (MembershipState.REMOVE_UNREACHABLE_WITH_MEMBER_STATUS.contains(m.status())
+                    && !remoteGossip.hasMember(m.uniqueAddress())) {
+                gossipLogger.debug("Pruned conflicting local gossip: {}", m);
+                prunedLocal = prunedLocal.prune(Gossip.vclockName(m.uniqueAddress()));
             }
+        }
+        Gossip prunedRemote = remoteGossip;
+        for (Member m : remoteGossip.members()) {
+            if (MembershipState.REMOVE_UNREACHABLE_WITH_MEMBER_STATUS.contains(m.status())
+                    && !localGossip.hasMember(m.uniqueAddress())) {
+                gossipLogger.debug("Pruned conflicting remote gossip: {}", m);
+                prunedRemote = prunedRemote.prune(Gossip.vclockName(m.uniqueAddress()));
+            }
+        }
+        Gossip merged = prunedRemote.merge(prunedLocal);
+        if (isVClockPruningCollision(merged, remoteGossip) || isVClockPruningCollision(merged, localGossip)) {
+            return merged.incrementVersion(vclockNode);
+        }
+        return merged;
+    }
+
+    private static boolean isVClockPruningCollision(Gossip merged, Gossip input) {
+        VectorClock.Ordering cmp = merged.version().compareTo(input.version());
+        return (cmp == VectorClock.Ordering.Same || cmp == VectorClock.Ordering.Before)
+                && !sameGossipState(merged, input);
+    }
+
+    private static boolean sameGossipState(Gossip a, Gossip b) {
+        return sameMembers(a.members(), b.members())
+                && a.tombstones().equals(b.tombstones())
+                && a.overview().reachability().equals(b.overview().reachability());
+    }
+
+    private static boolean sameMembers(NavigableSet<Member> a, NavigableSet<Member> b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        var itA = a.iterator();
+        var itB = b.iterator();
+        while (itA.hasNext()) {
+            Member m1 = itA.next();
+            Member m2 = itB.next();
+            if (!m1.uniqueAddress().equals(m2.uniqueAddress())
+                    || m1.status() != m2.status()
+                    || m1.upNumber() != m2.upNumber()
+                    || !m1.roles().equals(m2.roles())
+                    || !m1.appVersion().equals(m2.appVersion())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void checkForPrepareForShutdown() {
+        boolean selfTerminating = isSelfTerminatingInGossip();
+        if (!preparingForShutdown
+                && latestGossip().members().stream()
+                        .anyMatch(m -> MembershipState.PREPARE_FOR_SHUTDOWN_STATES.contains(m.status()))) {
+            log().debug("Detected full cluster shutdown");
+            if (selfTerminating) {
+                preparingForShutdown = true;
+            } else {
+                getSelf().tell(ClusterUserAction.PrepareForShutdown.INSTANCE, getSelf());
+            }
+        } else if (preparingForShutdown && !selfTerminating
+                && latestGossip().members().stream()
+                        .anyMatch(m -> MembershipState.ALLOWED_TO_PREPARE_TO_SHUTDOWN.contains(m.status()))) {
+            log().debug("Detected full cluster shutdown");
+            getSelf().tell(ClusterUserAction.PrepareForShutdown.INSTANCE, getSelf());
         }
     }
 

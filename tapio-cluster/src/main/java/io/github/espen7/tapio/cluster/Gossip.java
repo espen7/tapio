@@ -390,10 +390,10 @@ public final class Gossip implements Serializable {
     private static int statusPriority(MemberStatus status) {
         return switch (status) {
             case Removed -> 9;
-            case ReadyForShutdown -> 8;
-            case Down -> 7;
-            case Exiting -> 6;
-            case Leaving -> 5;
+            case Down -> 8;
+            case Exiting -> 7;
+            case Leaving -> 6;
+            case ReadyForShutdown -> 5;
             case PreparingForShutdown -> 4;
             case Up -> 3;
             case WeaklyUp -> 2;

@@ -134,6 +134,46 @@ public final class Reachability implements Serializable {
         return new Reachability(nextRecords, nextVersions);
     }
 
+    private static int statusRank(ReachabilityStatus status) {
+        return switch (status) {
+            case Reachable -> 0;
+            case Unreachable -> 1;
+            case Terminated -> 2;
+        };
+    }
+
+    private static Record mergeRecords(Record r1, Record r2) {
+        if (r1.version() > r2.version()) {
+            return r1;
+        }
+        if (r2.version() > r1.version()) {
+            return r2;
+        }
+        return statusRank(r1.status()) >= statusRank(r2.status()) ? r1 : r2;
+    }
+
+    private static List<Record> pruneAllReachable(List<Record> recs) {
+        if (recs.isEmpty()) {
+            return recs;
+        }
+        Set<UniqueAddress> observersWithNegative = new HashSet<>();
+        for (Record r : recs) {
+            if (r.status() != ReachabilityStatus.Reachable) {
+                observersWithNegative.add(r.observer());
+            }
+        }
+        if (observersWithNegative.isEmpty()) {
+            return List.of();
+        }
+        List<Record> filtered = new ArrayList<>();
+        for (Record r : recs) {
+            if (observersWithNegative.contains(r.observer())) {
+                filtered.add(r);
+            }
+        }
+        return filtered;
+    }
+
     /**
      * 按观察者版本号合并两份可达性表。
      *
@@ -151,29 +191,73 @@ public final class Reachability implements Serializable {
         for (UniqueAddress obs : allObservers) {
             long v1 = this.versions.getOrDefault(obs, 0L);
             long v2 = other.versions.getOrDefault(obs, 0L);
-            Reachability winner;
-            if (v1 > v2) {
-                winner = this;
-            } else if (v2 > v1) {
-                winner = other;
-            } else {
-                boolean has1 = this.records.stream().anyMatch(r -> r.observer().equals(obs));
-                boolean has2 = other.records.stream().anyMatch(r -> r.observer().equals(obs));
-                winner = (has1 && has2) ? this : null;
+            Map<UniqueAddress, Record> rows1 = observerRows(obs);
+            Map<UniqueAddress, Record> rows2 = other.observerRows(obs);
+
+            List<Record> obsRecords = new ArrayList<>();
+            if (rows1 != null && rows2 != null) {
+                if (v1 > v2) {
+                    for (Record r : rows1.values()) {
+                        if (allowed.contains(r.subject())) {
+                            obsRecords.add(r);
+                        }
+                    }
+                } else if (v2 > v1) {
+                    for (Record r : rows2.values()) {
+                        if (allowed.contains(r.subject())) {
+                            obsRecords.add(r);
+                        }
+                    }
+                } else {
+                    for (Map.Entry<UniqueAddress, Record> e : rows1.entrySet()) {
+                        if (allowed.contains(e.getKey())) {
+                            Record r2 = rows2.get(e.getKey());
+                            obsRecords.add(r2 != null ? mergeRecords(e.getValue(), r2) : e.getValue());
+                        }
+                    }
+                    for (Map.Entry<UniqueAddress, Record> e : rows2.entrySet()) {
+                        if (allowed.contains(e.getKey()) && !rows1.containsKey(e.getKey())) {
+                            obsRecords.add(e.getValue());
+                        }
+                    }
+                }
+            } else if (rows1 != null && v1 >= v2) {
+                for (Record r : rows1.values()) {
+                    if (allowed.contains(r.subject())) {
+                        obsRecords.add(r);
+                    }
+                }
+            } else if (rows2 != null && v2 >= v1) {
+                for (Record r : rows2.values()) {
+                    if (allowed.contains(r.subject())) {
+                        obsRecords.add(r);
+                    }
+                }
+            }
+
+            boolean hasNegative = obsRecords.stream().anyMatch(r -> r.status() != ReachabilityStatus.Reachable);
+            if (hasNegative) {
+                mergedRecords.addAll(obsRecords);
             }
             long winVer = Math.max(v1, v2);
             if (winVer > 0) {
                 mergedVersions.put(obs, winVer);
             }
-            if (winner != null) {
-                for (Record r : winner.records) {
-                    if (r.observer().equals(obs) && allowed.contains(r.subject())) {
-                        mergedRecords.add(r);
-                    }
-                }
-            }
         }
         return new Reachability(mergedRecords, mergedVersions);
+    }
+
+    private Map<UniqueAddress, Record> observerRows(UniqueAddress observer) {
+        Map<UniqueAddress, Record> rows = null;
+        for (Record r : records) {
+            if (r.observer().equals(observer)) {
+                if (rows == null) {
+                    rows = new HashMap<>();
+                }
+                rows.put(r.subject(), r);
+            }
+        }
+        return rows;
     }
 
     /**
@@ -186,9 +270,9 @@ public final class Reachability implements Serializable {
         if (records.isEmpty() && versions.isEmpty()) {
             return this;
         }
-        List<Record> nextRecords = records.stream()
+        List<Record> nextRecords = pruneAllReachable(records.stream()
                 .filter(r -> !nodes.contains(r.observer()) && !nodes.contains(r.subject()))
-                .toList();
+                .toList());
         Map<UniqueAddress, Long> nextVersions = new HashMap<>(versions);
         nodes.forEach(nextVersions::remove);
         return new Reachability(nextRecords, nextVersions);
@@ -239,7 +323,7 @@ public final class Reachability implements Serializable {
 
     /** 返回是否全员可达（无任何不可达或已终止记录）。 */
     public boolean isAllReachable() {
-        return records.isEmpty();
+        return records.isEmpty() || allUnreachableOrTerminated().isEmpty();
     }
 
     /** 返回指定观察者标记为不可达（不含 Terminated）的节点集合。 */
@@ -258,9 +342,9 @@ public final class Reachability implements Serializable {
         if (observers.isEmpty() || (records.isEmpty() && versions.isEmpty())) {
             return this;
         }
-        List<Record> nextRecords = records.stream()
+        List<Record> nextRecords = pruneAllReachable(records.stream()
                 .filter(r -> !observers.contains(r.observer()))
-                .toList();
+                .toList());
         Map<UniqueAddress, Long> nextVersions = new HashMap<>(versions);
         observers.forEach(nextVersions::remove);
         return new Reachability(nextRecords, nextVersions);
@@ -271,7 +355,7 @@ public final class Reachability implements Serializable {
         if (records.isEmpty()) {
             return this;
         }
-        List<Record> nextRecords = records.stream().filter(pred).toList();
+        List<Record> nextRecords = pruneAllReachable(records.stream().filter(pred).toList());
         return new Reachability(nextRecords, versions);
     }
 

@@ -1,6 +1,6 @@
 # Actor 源码移植记录
 
-移植对照基线为 Pekko commit `2119e6719a5f2e98878ec4bab3faea247c8a64bb`（从 `d7e421a2d03c1e5d8f52efa33c1137308dd8963e` 同步更新）。Java 包前缀为
+移植对照基线为 Pekko commit `77c49de966`（经 `d7e421a2d0` → `2119e6719a` → `77c49de966` 同步更新）。Java 包前缀为
 `io.github.espen7.tapio`，相对包路径、class 名称和 method 名称尽量与 Pekko 一致。
 `ActorPath.Scheme` 统一提供 `tapio` ActorPath scheme 和 runtime 配置根；内部 `@InternalApi` 常量类 `io.github.espen7.tapio.actor.ConfigKeys` 集中收口 `tapio.*` 配置路径常量（Pekko 上游在各处直接内联 `"pekko.*"` 字符串，此常量表仅作 Java 侧内部配置键管理，不构成对外 Pekko 契约）。
 本记录按迁移批次更新；“本批对账完成”只表示所列契约已有实现和定向测试，不代表整个 Classic Actor
@@ -609,3 +609,12 @@ Tapio 是独立 Java 移植，不复制 Pekko 源文件。Pekko 使用 Apache-2.
   - `DDataRememberEntitiesCoordinatorStore` 以 `ORSet<String>` 替代未移植的 `GSet`；`ExternalShardAllocationStrategy` 以 `LWWRegister<ShardLocations>` 替代未移植的 `LWWMap`。
   - `ClusterSingletonManagerSettings.withLeaseUsageSettings` 保留原方法名以兼容现有调用方。
   - `MonitorableThreadFactory` 的虚拟化载体线程使用 `TapioForkJoinWorkerThread`（Java 25 边界下不直接引用 JDK 内部 `CarrierThread`）。
+
+## 上游基线同步（`2119e6719a` → `77c49de966`）
+
+- **`tapio-cluster`**：
+  - **`#4616`**：`Gossip.statusPriority` 将 `ReadyForShutdown` / `PreparingForShutdown` 优先级调整至 `Down`、`Exiting`、`Leaving` 之后；`ClusterCoreDaemon` 新增 `isSelfTerminatingInGossip` 与 `detectPrepareForShutdown()`，在 `Welcome` / `receiveGossip` 与 `checkForPrepareForShutdown()` 中统一检测全集群关闭并避免覆盖离开状态。
+  - **`#4618`**：`ClusterCoreDaemon` 新增 `mergeConflictingGossips`、`isVClockPruningCollision`、`sameGossipState` 与 `sameMembers`，在 `VectorClock.Same` 但 payload 不一致或裁剪产生版本碰撞时正确合并并递增本节点时钟。
+  - **`#4619`**：`Reachability` 新增 `pruneAllReachable` 清理全 `Reachable` 的 observer 记录，在 `merge` 同版本分支通过 `mergeRecords`（`Reachable < Unreachable < Terminated`）合并，并在 `isAllReachable()` 中补充空不可达集合判定。
+  - **`#4621`**：`ClusterReadView` 已直接基于 `Gossip` 与 `UniqueAddress` 刷新视图，不受旧 incarnation `MemberEvent` 影响。
+- **其余模块**：`actor` 变更文件（`BoundedControlAwareMailbox`、`FutureTimeoutSupport`、`BoundedBlockingQueue`、`SerializedSuspendableExecutionContext`、`CompletionStages`、`Version`）当前未在 Tapio 移植；`remote` 仅变更 Artery；其余模块仅变更测试。
