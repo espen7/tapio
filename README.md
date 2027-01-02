@@ -157,8 +157,9 @@ Detailed configuration notes and source-level design records are available in [d
 
 1. Complete bilingual user documentation (`tapio-actor` first, followed by Remoting, Cluster, Sharding, and Distributed Data).
 2. Add Kubernetes-based cluster discovery and Bootstrap (`pekko-management` equivalent).
-3. Validate and benchmark the Java 25 and virtual-thread execution model under representative high-concurrency workloads.
-4. Stabilize public APIs and configuration, and publish the first Maven release.
+3. Add a dedicated control TCP connection channel in `tapio-remote` to isolate heartbeats and system control messages from ordinary user traffic, eliminating single-connection head-of-line blocking without pulling in Streams/Artery.
+4. Validate and benchmark the Java 25 and virtual-thread execution model under representative high-concurrency workloads.
+5. Stabilize public APIs and configuration, and publish the first Maven release.
 
 ## Contributing
 

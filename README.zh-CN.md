@@ -151,8 +151,9 @@ Tapio 只依赖 `slf4j-api`，不捆绑 provider。如需桥接到 SLF4J，请�
 
 1. 完善中英文使用文档（优先 `tapio-actor` 本地核心，随后覆盖 Remoting、Cluster、Sharding 与 Distributed Data）。
 2. 添加基于 Kubernetes 的集群发现与 Bootstrap（对应 `pekko-management`）。
-3. 在真实高并发负载下验证并基准测试 Java 25 与虚拟线程执行模型。
-4. 稳定公开 API 与配置契约，发布首个 Maven 正式版本。
+3. 为 `tapio-remote` 增加独立的控制 TCP 连接通道，将心跳与系统控制消息和普通业务数据流物理隔离，在不引入 Streams/Artery 的前提下解决单连接队头阻塞问题。
+4. 在真实高并发负载下验证并基准测试 Java 25 与虚拟线程执行模型。
+5. 稳定公开 API 与配置契约，发布首个 Maven 正式版本。
 
 ## 参与贡献
 
